@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, ChangeEvent } from 'react';
+import React, { useState, useEffect, useCallback, useRef, ChangeEvent } from 'react';
 import { useLabStore, LabMetadata, CoursePreset } from '../store';
 
 const BUILT_IN_PRESETS: CoursePreset[] = [
@@ -37,6 +37,7 @@ const FrontPageEditor: React.FC<FrontPageEditorProps> = ({ initiallyOpen = false
   const [isOpen, setIsOpen] = useState(initiallyOpen);
   const [selectedPreset, setSelectedPreset] = useState('custom');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saved'>('idle');
+  const datePickerRef = useRef<HTMLInputElement>(null);
 
   // Merge built-in and custom presets into a single lookup
   const allPresets = [...BUILT_IN_PRESETS, ...customCoursePresets];
@@ -196,6 +197,64 @@ const FrontPageEditor: React.FC<FrontPageEditorProps> = ({ initiallyOpen = false
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             {metadataFields.map((field) => {
               if (field.key === 'logoUrl') return null;
+
+              if (field.key === 'dateOfSubmission') {
+                const rawVal = (metadata.dateOfSubmission || '') as string;
+                const isoDateValue = /^\d{4}-\d{2}-\d{2}$/.test(rawVal) ? rawVal : '';
+
+                const openCalendar = () => {
+                  const picker = datePickerRef.current;
+                  if (!picker) return;
+                  if (typeof picker.showPicker === 'function') {
+                    try {
+                      picker.showPicker();
+                      return;
+                    } catch {
+                      // Fallback to focus/click below
+                    }
+                  }
+                  picker.focus();
+                  picker.click();
+                };
+
+                return (
+                  <div key={field.key} className="flex flex-col gap-1">
+                    <label className="text-[11px] font-bold text-black dark:text-white uppercase tracking-[0.032em]">
+                      {field.label}
+                    </label>
+                    <div className="relative flex items-center">
+                      <input
+                        type="text"
+                        value={rawVal}
+                        onChange={(e) => updateMetadata({ dateOfSubmission: e.target.value })}
+                        placeholder={field.placeholder}
+                        className="w-full border border-black dark:border-white/30 rounded-full pl-4 pr-10 py-2 text-xs text-black dark:text-white bg-white dark:bg-[#0f172a] font-medium focus:outline-none placeholder:text-black/40 dark:placeholder:text-white/40"
+                      />
+                      <input
+                        ref={datePickerRef}
+                        type="date"
+                        value={isoDateValue}
+                        onChange={(e) => updateMetadata({ dateOfSubmission: e.target.value })}
+                        tabIndex={-1}
+                        aria-hidden="true"
+                        className="absolute right-2 w-7 h-7 opacity-0 pointer-events-none dark:[color-scheme:dark]"
+                      />
+                      <button
+                        type="button"
+                        onClick={openCalendar}
+                        className="absolute right-1.5 w-7 h-7 rounded-full border border-black dark:border-white/30 bg-[#dceeff] dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:bg-[#ffd731] text-black dark:text-white dark:hover:text-black flex items-center justify-center transition-colors cursor-pointer"
+                        title="Pick date from calendar"
+                        aria-label="Pick date from calendar"
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+
               return (
                 <div key={field.key} className="flex flex-col gap-1">
                   <label className="text-[11px] font-bold text-black dark:text-white uppercase tracking-[0.032em]">

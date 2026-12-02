@@ -98,11 +98,10 @@ export const MarkdownConverter: React.FC<MarkdownConverterProps> = ({
         <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={toggleFrontPage}
-            className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer ${
-              effectiveMetadata.includeFrontPage
-                ? 'bg-[#55db9c] text-black'
-                : 'bg-[#e9e9e9] dark:bg-[#334155] text-black/60 dark:text-white/60'
-            }`}
+            className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer ${effectiveMetadata.includeFrontPage
+              ? 'bg-[#55db9c] text-black'
+              : 'bg-[#e9e9e9] dark:bg-[#334155] text-black/60 dark:text-white/60'
+              }`}
           >
             {effectiveMetadata.includeFrontPage ? '✓ Cover Page Included' : '✕ Cover Page Skipped'}
           </button>
@@ -116,24 +115,22 @@ export const MarkdownConverter: React.FC<MarkdownConverterProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => setActiveTab('editor')}
-              className={`px-3.5 py-1 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer ${
-                activeTab === 'editor'
-                  ? 'bg-black dark:bg-white text-white dark:text-black'
-                  : 'bg-white dark:bg-[#334155] text-black dark:text-white hover:bg-[#e9e9e9] dark:hover:bg-[#475569]'
-              }`}
+              className={`px-3.5 py-1 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer ${activeTab === 'editor'
+                ? 'bg-black dark:bg-white text-white dark:text-black'
+                : 'bg-white dark:bg-[#334155] text-black dark:text-white hover:bg-[#e9e9e9] dark:hover:bg-[#475569]'
+                }`}
             >
               Markdown Text
             </button>
             <button
               onClick={() => setActiveTab('preview')}
               disabled={!hasContent}
-              className={`px-3.5 py-1 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all ${
-                activeTab === 'preview'
-                  ? 'bg-black dark:bg-white text-white dark:text-black'
-                  : hasContent
-                    ? 'bg-white dark:bg-[#334155] text-black dark:text-white hover:bg-[#e9e9e9] dark:hover:bg-[#475569] cursor-pointer'
-                    : 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 dark:border-white/20 cursor-not-allowed'
-              }`}
+              className={`px-3.5 py-1 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all ${activeTab === 'preview'
+                ? 'bg-black dark:bg-white text-white dark:text-black'
+                : hasContent
+                  ? 'bg-white dark:bg-[#334155] text-black dark:text-white hover:bg-[#e9e9e9] dark:hover:bg-[#475569] cursor-pointer'
+                  : 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 dark:border-white/20 cursor-not-allowed'
+                }`}
             >
               Preview ({parseResult.questions.length})
             </button>
@@ -198,11 +195,10 @@ int main() {
             {parseResult.questions.map((q, idx) => (
               <div
                 key={q.id || idx}
-                className={`p-3.5 rounded-[16px] border text-xs ${
-                  q.type === 'subheading'
-                    ? 'bg-[#e9ccff] dark:bg-[#3b1d60] border-black dark:border-white/20 font-bold text-black dark:text-white'
-                    : 'bg-white dark:bg-[#1e293b] border-black dark:border-white/20 text-black dark:text-white'
-                }`}
+                className={`p-3.5 rounded-[16px] border text-xs ${q.type === 'subheading'
+                  ? 'bg-[#e9ccff] dark:bg-[#3b1d60] border-black dark:border-white/20 font-bold text-black dark:text-white'
+                  : 'bg-white dark:bg-[#1e293b] border-black dark:border-white/20 text-black dark:text-white'
+                  }`}
               >
                 {q.type === 'subheading' ? (
                   <div className="text-sm font-display font-extrabold uppercase flex items-center gap-2">
@@ -300,11 +296,10 @@ int main() {
           {({ loading }) => (
             <button
               disabled={loading || !hasContent}
-              className={`w-full py-3.5 px-6 rounded-full font-bold tracking-[0.032em] uppercase border border-black dark:border-white/30 transition-all text-xs flex items-center justify-center gap-2 ${
-                loading || !hasContent
-                  ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 dark:border-white/20 cursor-not-allowed'
-                  : 'bg-black hover:bg-neutral-800 text-white cursor-pointer active:scale-95'
-              }`}
+              className={`w-full py-3.5 px-6 rounded-full font-bold tracking-[0.032em] uppercase border border-black dark:border-white/30 transition-all text-xs flex items-center justify-center gap-2 ${loading || !hasContent
+                ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 dark:border-white/20 cursor-not-allowed'
+                : 'bg-black hover:bg-neutral-800 text-white cursor-pointer active:scale-95'
+                }`}
             >
               {loading ? (
                 <span>GENERATING PDF...</span>
@@ -322,11 +317,10 @@ int main() {
         <button
           onClick={handleOpenInEditor}
           disabled={!hasContent}
-          className={`w-full sm:flex-1 py-3.5 px-6 rounded-full font-bold tracking-[0.032em] uppercase transition-all text-xs flex items-center justify-center gap-2 border border-black dark:border-white/30 ${
-            !hasContent
-              ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 dark:border-white/20 cursor-not-allowed'
-              : 'bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:bg-[#ffd731] text-black dark:text-white dark:hover:text-black cursor-pointer active:scale-95'
-          }`}
+          className={`w-full sm:flex-1 py-3.5 px-6 rounded-full font-bold tracking-[0.032em] uppercase transition-all text-xs flex items-center justify-center gap-2 border border-black dark:border-white/30 ${!hasContent
+            ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 dark:border-white/20 cursor-not-allowed'
+            : 'bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:bg-[#ffd731] text-black dark:text-white dark:hover:text-black cursor-pointer active:scale-95'
+            }`}
         >
           <span>✏️</span>
           <span>Open & Edit in Workspace</span>

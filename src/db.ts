@@ -23,10 +23,31 @@ export interface DBCoursePreset {
   faculty: string;
 }
 
+export interface DBHistoryMetadata extends LabMetadata {
+  logoBlob?: Blob | null;
+}
+
+export interface DBHistoryEntry {
+  id: string;
+  label: string;
+  kind: 'autosave' | 'snapshot';
+  createdAt: number;
+  updatedAt: number;
+  metadata: DBHistoryMetadata;
+  questions: DBQuestion[];
+}
+
+export interface DBSetting {
+  key: string;
+  value: unknown;
+}
+
 export class LabDatabase extends Dexie {
   metadata!: Table<DBMetadata>;
   questions!: Table<DBQuestion>;
   coursePresets!: Table<DBCoursePreset>;
+  history!: Table<DBHistoryEntry>;
+  settings!: Table<DBSetting>;
 
   constructor() {
     super('LabDatabase');
@@ -59,6 +80,21 @@ export class LabDatabase extends Dexie {
       metadata: 'id',
       questions: 'id, order',
       coursePresets: 'id',
+    });
+
+    this.version(6).stores({
+      metadata: 'id',
+      questions: 'id, order',
+      coursePresets: 'id',
+      history: 'id, updatedAt, kind',
+    });
+
+    this.version(7).stores({
+      metadata: 'id',
+      questions: 'id, order',
+      coursePresets: 'id',
+      history: 'id, updatedAt, kind',
+      settings: 'key',
     });
   }
 }
