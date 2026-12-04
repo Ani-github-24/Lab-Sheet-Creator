@@ -14,7 +14,7 @@ const CellInserter: React.FC<CellInserterProps> = ({ index }) => {
   const addMarkdownCell = useLabStore((state) => state.addMarkdownCell);
 
   return (
-    <div className="relative h-7 -my-2 flex items-center justify-center group/inserter z-20">
+    <div className="relative h-3 -my-1.5 flex items-center justify-center group/inserter z-20">
       <div className="absolute inset-x-4 h-[1px] bg-black dark:bg-white/40 opacity-0 group-hover/inserter:opacity-100 transition-opacity duration-150 pointer-events-none" />
       <div className="opacity-0 group-hover/inserter:opacity-100 transition-all duration-150 transform scale-90 group-hover/inserter:scale-100 flex items-center gap-1.5 bg-[#dceeff] dark:bg-[#0f172a] p-1 rounded-full z-20 border border-black dark:border-white/30 pointer-events-auto">
         <button
@@ -95,9 +95,9 @@ const DocCellCard: React.FC<DocCellCardProps> = ({ cell, index, total }) => {
   };
 
   return (
-    <div className="group/cell relative rounded-[16px] border border-transparent hover:border-black/25 dark:hover:border-white/25 bg-white dark:bg-[#1e293b] p-3.5 transition-all">
-      {/* Subtle floating cell controls */}
-      <div className="flex items-center justify-end gap-1 mb-1.5 opacity-0 group-hover/cell:opacity-100 focus-within:opacity-100 transition-opacity">
+    <div className="group/cell relative rounded-[12px] border border-transparent hover:border-black/25 dark:hover:border-white/25 bg-white dark:bg-[#1e293b] px-2 py-0.5 transition-all">
+      {/* Floating cell controls on hover (takes zero vertical space at rest) */}
+      <div className="absolute -top-2.5 right-2 z-30 flex items-center gap-1 opacity-0 group-hover/cell:opacity-100 focus-within:opacity-100 transition-opacity bg-white/95 dark:bg-[#0f172a]/95 px-1.5 py-0.5 rounded-full border border-black/20 dark:border-white/25 shadow-sm">
         {cell.kind === 'text' && !isEditing && (
           <button
             type="button"
@@ -174,7 +174,7 @@ const DocCellCard: React.FC<DocCellCardProps> = ({ cell, index, total }) => {
           ) : (
             <div
               onClick={() => setIsEditing(true)}
-              className="cursor-text rounded-[10px] p-1 hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors min-h-[1.5rem]"
+              className="cursor-text rounded-[8px] px-1 py-0.5 hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors"
               title="Click to edit text"
             >
               {cell.content.trim() ? (
@@ -309,6 +309,8 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
 }) => {
   const metadata = useLabStore((state) => state.metadata);
   const toggleFrontPage = useLabStore((state) => state.toggleFrontPage);
+  const includeMdBorder = useLabStore((state) => state.includeMdBorder);
+  const toggleMdBorder = useLabStore((state) => state.toggleMdBorder);
   const goHome = useLabStore((state) => state.goHome);
   const historyEntries = useLabStore((state) => state.historyEntries);
   const lastSavedAt = useLabStore((state) => state.lastSavedAt);
@@ -475,6 +477,21 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
               <span>Front Page: {metadata.includeFrontPage ? 'ON' : 'OFF'}</span>
             </button>
 
+            {/* Page Border Toggle */}
+            <button
+              type="button"
+              onClick={toggleMdBorder}
+              className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer flex items-center gap-1.5 ${
+                includeMdBorder
+                  ? 'bg-[#55db9c] text-black'
+                  : 'bg-[#e9e9e9] dark:bg-[#334155] text-black/70 dark:text-white/70'
+              }`}
+              title="Toggle page border frame in exported Markdown PDF"
+            >
+              <span>{includeMdBorder ? '✓' : '✕'}</span>
+              <span>Border: {includeMdBorder ? 'ON' : 'OFF'}</span>
+            </button>
+
             {metadata.includeFrontPage && (
               <button
                 type="button"
@@ -550,6 +567,7 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
                   metadata={effectiveMetadata}
                   questions={[]}
                   docCells={markdownCells}
+                  includeDocBorder={includeMdBorder}
                 />
               }
               fileName={pdfFileName}
@@ -722,7 +740,13 @@ Hover between any two blocks to click "+ Screenshot", "+ Text", or "+ Code"!`}
                   </div>
                 </div>
               ) : (
-                <div className="bg-white dark:bg-[#1e293b] rounded-[24px] border border-black dark:border-white/20 p-4 sm:p-6">
+                <div
+                  className={`bg-white dark:bg-[#1e293b] rounded-[20px] p-4 sm:p-5 space-y-0.5 ${
+                    includeMdBorder
+                      ? 'border-2 border-black dark:border-white/60'
+                      : 'border border-black/20 dark:border-white/20'
+                  }`}
+                >
                   <CellInserter index={0} />
                   {markdownCells.map((cell, idx) => (
                     <React.Fragment key={cell.id}>

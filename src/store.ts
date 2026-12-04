@@ -148,6 +148,8 @@ export interface LabState {
   isDarkMode: boolean;
   toggleDarkMode: () => void;
   toggleFrontPage: () => void;
+  includeMdBorder: boolean;
+  toggleMdBorder: () => void;
   showPdfViewer: boolean;
   setShowPdfViewer: (show: boolean) => void;
   togglePdfViewer: () => void;
@@ -571,6 +573,14 @@ export const useLabStore = create<LabState>((set, get) => ({
   localSyncError: null,
   pendingFolderConflict: null,
   isDarkMode: localStorage.getItem('labsheet-dark-mode') === 'true',
+  includeMdBorder: localStorage.getItem('labsheet-md-border') === 'true',
+  toggleMdBorder: () => {
+    set((state) => {
+      const next = !state.includeMdBorder;
+      localStorage.setItem('labsheet-md-border', String(next));
+      return { includeMdBorder: next };
+    });
+  },
   isInitialized: false,
   isSetupComplete: false,
   activePage: 'home',

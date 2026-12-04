@@ -153,8 +153,8 @@ const styles = StyleSheet.create({
   },
   h2Heading: {
     fontSize: 14,
-    marginTop: 12,
-    marginBottom: 6,
+    marginTop: 8,
+    marginBottom: 4,
     paddingBottom: 2,
     borderBottomWidth: 0.75,
     borderBottomColor: '#cbd5e1',
@@ -163,25 +163,25 @@ const styles = StyleSheet.create({
   },
   h3Heading: {
     fontSize: 12,
-    marginTop: 8,
-    marginBottom: 4,
+    marginTop: 6,
+    marginBottom: 3,
     color: '#111827',
   },
   minorHeading: {
     fontSize: 11,
-    marginTop: 6,
-    marginBottom: 4,
+    marginTop: 4,
+    marginBottom: 3,
     color: '#111827',
   },
   docPage: {
     flexDirection: 'column',
     backgroundColor: '#ffffff',
-    padding: 40,
+    padding: 36,
     fontSize: 11,
     color: '#1f2937',
   },
   docCellWrapper: {
-    marginBottom: 6,
+    marginBottom: 2,
   },
   captionText: {
     fontSize: 9,
@@ -635,9 +635,15 @@ interface LabDocumentProps {
   metadata: LabMetadata;
   questions: LabQuestion[];
   docCells?: MarkdownDocCell[];
+  includeDocBorder?: boolean;
 }
 
-const LabDocument: React.FC<LabDocumentProps> = ({ metadata, questions, docCells }) => {
+const LabDocument: React.FC<LabDocumentProps> = ({
+  metadata,
+  questions,
+  docCells,
+  includeDocBorder = false,
+}) => {
   const baseFont = metadata.fontFamily || 'Helvetica';
   const boldFont = { fontFamily: getBoldFont(baseFont) };
   const isDocMode = Boolean(docCells && docCells.length > 0);
@@ -726,6 +732,7 @@ const LabDocument: React.FC<LabDocumentProps> = ({ metadata, questions, docCells
       {/* Normal Markdown Document Pages */}
       {isDocMode ? (
         <Page size="A4" style={[styles.docPage, { fontFamily: baseFont }]}>
+          {includeDocBorder ? <View fixed style={styles.pageBorderFrame} /> : null}
           <View>
             {docCells!.map((cell) => {
               if (cell.kind === 'code') {
