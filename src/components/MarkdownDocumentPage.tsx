@@ -8,46 +8,44 @@ import { getPdfFileName } from '../utils/pdfFileName';
 
 interface CellInserterProps {
   index: number;
-  alwaysVisible?: boolean;
 }
 
-const CellInserter: React.FC<CellInserterProps> = ({ index, alwaysVisible = false }) => {
+const CellInserter: React.FC<CellInserterProps> = ({ index }) => {
   const addMarkdownCell = useLabStore((state) => state.addMarkdownCell);
 
   return (
-    <div className="relative h-8 -my-1.5 flex items-center justify-center group/inserter z-10">
-      <div
-        className={`absolute inset-x-2 h-[1px] bg-black/25 dark:bg-white/25 transition-opacity ${
-          alwaysVisible ? 'opacity-100' : 'opacity-0 group-hover/inserter:opacity-100'
-        }`}
-      />
-      <div
-        className={`relative flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-black dark:border-white/30 bg-[#dceeff] dark:bg-[#0f172a] transition-all ${
-          alwaysVisible
-            ? 'opacity-100 scale-100'
-            : 'opacity-25 group-hover/inserter:opacity-100 scale-95 group-hover/inserter:scale-100'
-        }`}
-      >
+    <div className="relative h-7 -my-2 flex items-center justify-center group/inserter z-20">
+      <div className="absolute inset-x-4 h-[1px] bg-black dark:bg-white/40 opacity-0 group-hover/inserter:opacity-100 transition-opacity duration-150 pointer-events-none" />
+      <div className="opacity-0 group-hover/inserter:opacity-100 transition-all duration-150 transform scale-90 group-hover/inserter:scale-100 flex items-center gap-1.5 bg-[#dceeff] dark:bg-[#0f172a] p-1 rounded-full z-20 border border-black dark:border-white/30 pointer-events-auto">
         <button
           type="button"
-          onClick={() => addMarkdownCell('screenshot', index)}
-          className="px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-[#ffd731] hover:bg-[#f0c818] text-black text-[10px] font-bold uppercase tracking-[0.032em] cursor-pointer transition-colors"
+          onClick={(e) => {
+            e.stopPropagation();
+            addMarkdownCell('screenshot', index);
+          }}
+          className="px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-[#ffd731] hover:bg-[#f0c818] text-black text-[10px] font-bold uppercase tracking-[0.032em] cursor-pointer transition-colors active:scale-95"
           title="Insert screenshot cell here"
         >
           ＋ Screenshot
         </button>
         <button
           type="button"
-          onClick={() => addMarkdownCell('text', index)}
-          className="px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#e9ccff] dark:hover:bg-[#475569] text-black dark:text-white text-[10px] font-bold uppercase tracking-[0.032em] cursor-pointer transition-colors"
+          onClick={(e) => {
+            e.stopPropagation();
+            addMarkdownCell('text', index);
+          }}
+          className="px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#e9ccff] dark:hover:bg-[#475569] text-black dark:text-white text-[10px] font-bold uppercase tracking-[0.032em] cursor-pointer transition-colors active:scale-95"
           title="Insert editable text cell here"
         >
           ＋ Text
         </button>
         <button
           type="button"
-          onClick={() => addMarkdownCell('code', index)}
-          className="px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#e9e9e9] dark:hover:bg-[#475569] text-black dark:text-white text-[10px] font-bold uppercase tracking-[0.032em] cursor-pointer transition-colors"
+          onClick={(e) => {
+            e.stopPropagation();
+            addMarkdownCell('code', index);
+          }}
+          className="px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#e9e9e9] dark:hover:bg-[#475569] text-black dark:text-white text-[10px] font-bold uppercase tracking-[0.032em] cursor-pointer transition-colors active:scale-95"
           title="Insert code cell here"
         >
           ＋ Code
@@ -616,10 +614,7 @@ Hover between any two blocks to click "+ Screenshot", "+ Text", or "+ Code"!`}
                   {markdownCells.map((cell, idx) => (
                     <React.Fragment key={cell.id}>
                       <DocCellCard cell={cell} index={idx} total={markdownCells.length} />
-                      <CellInserter
-                        index={idx + 1}
-                        alwaysVisible={idx === markdownCells.length - 1}
-                      />
+                      <CellInserter index={idx + 1} />
                     </React.Fragment>
                   ))}
                 </div>
