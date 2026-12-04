@@ -92,13 +92,16 @@ export const MarkdownRichText: React.FC<MarkdownRichTextProps> = ({
         }
 
         if (block.type === 'heading') {
+          const levelClass =
+            block.level === 1
+              ? 'text-xl sm:text-2xl font-extrabold pb-1.5 border-b-2 border-black/20 dark:border-white/20 mt-2'
+              : block.level === 2
+                ? 'text-lg sm:text-xl font-bold pb-1 border-b border-black/15 dark:border-white/15 mt-2'
+                : block.level === 3
+                  ? 'text-base font-bold mt-1'
+                  : 'text-[13px] font-bold tracking-tight';
           return (
-            <div
-              key={idx}
-              className={`font-bold text-black dark:text-white ${
-                block.level <= 3 ? 'text-base' : 'text-[13px] tracking-tight'
-              }`}
-            >
+            <div key={idx} className={`text-black dark:text-white ${levelClass}`}>
               <InlineSpans text={block.text} />
             </div>
           );

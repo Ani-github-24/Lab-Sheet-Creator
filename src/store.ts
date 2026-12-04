@@ -14,6 +14,7 @@ import {
   verifyFolderPermission,
   writeVaultToFolder,
 } from './utils/localFolderSync';
+import { parseMarkdownToDocCells } from './utils/markdownParser';
 
 export interface LabMetadata {
   labNumber: string;
@@ -42,6 +43,16 @@ export interface LabQuestion {
   codeSnippet?: string;
   type?: 'question' | 'subheading';
 }
+
+export interface MarkdownDocCell {
+  id: string;
+  kind: 'text' | 'code' | 'screenshot';
+  content: string;
+  language?: string;
+  screenshotUrl?: string | null;
+}
+
+export type ActivePage = 'home' | 'markdown' | 'workspace';
 
 export interface CoursePreset {
   id: string;
@@ -84,7 +95,21 @@ export interface LabState {
   undo: () => void;
   isInitialized: boolean;
   isSetupComplete: boolean;
+  activePage: ActivePage;
   completeSetup: () => void;
+  goHome: () => void;
+  openMarkdownPage: () => void;
+  rawMarkdown: string;
+  markdownDocTitle: string;
+  markdownCells: MarkdownDocCell[];
+  setRawMarkdownAndParse: (md: string) => void;
+  addMarkdownCell: (kind: 'text' | 'code' | 'screenshot', atIndex: number) => void;
+  updateMarkdownCell: (id: string, patch: Partial<MarkdownDocCell>) => void;
+  attachCellScreenshot: (id: string, file: Blob) => void;
+  removeCellScreenshot: (id: string) => void;
+  deleteMarkdownCell: (id: string) => void;
+  moveMarkdownCell: (id: string, direction: 'up' | 'down') => void;
+  clearMarkdownDoc: () => void;
   initializeStore: () => Promise<void>;
   updateMetadata: (fields: Partial<LabMetadata>) => void;
   addQuestion: (text: string, prefix?: string) => void;
@@ -220,6 +245,7 @@ async function reloadStoreStateFromDB(openWorkspace = false) {
     historyEntries: dbHistory.map(toHistorySummary),
     lastSavedAt: autosaveEntry?.updatedAt ?? null,
     isSetupComplete: openWorkspace ? true : prevState.isSetupComplete,
+    activePage: openWorkspace ? 'workspace' : prevState.activePage,
   });
 }
 
@@ -400,7 +426,126 @@ export const useLabStore = create<LabState>((set, get) => ({
   isDarkMode: localStorage.getItem('labsheet-dark-mode') === 'true',
   isInitialized: false,
   isSetupComplete: false,
-  completeSetup: () => set({ isSetupComplete: true }),
+  activePage: 'home',
+  completeSetup: () => set({ isSetupComplete: true, activePage: 'workspace' }),
+  goHome: () => set({ isSetupComplete: false, activePage: 'home' }),
+  openMarkdownPage: () => set({ isSetupComplete: false, activePage: 'markdown' }),
+  rawMarkdown: '',
+  markdownDocTitle: '',
+  markdownCells: [],
+
+  setRawMarkdownAndParse: (md: string) => {
+    const prevCells = get().markdownCells;
+    const prevScreenshots = prevCells.filter((c) => c.kind === 'screenshot' && c.screenshotUrl);
+    const parsed = parseMarkdownToDocCells(md);
+
+    // Re-attach screenshots onto matching screenshot cells if still present
+    let shotIdx = 0;
+    const nextCells = parsed.cells.map((cell) => {
+      if (cell.kind === 'screenshot' && !cell.screenshotUrl && shotIdx < prevScreenshots.length) {
+        const reused = prevScreenshots[shotIdx++];
+        return { ...cell, screenshotUrl: reused.screenshotUrl };
+      }
+      return cell;
+    });
+
+    // Revoke any screenshot blob URLs that were not reused
+    const reusedSet = new Set(nextCells.map((c) => c.screenshotUrl).filter(Boolean));
+    prevScreenshots.forEach((c) => {
+      if (c.screenshotUrl && c.screenshotUrl.startsWith('blob:') && !reusedSet.has(c.screenshotUrl)) {
+        URL.revokeObjectURL(c.screenshotUrl);
+      }
+    });
+
+    set({
+      rawMarkdown: md,
+      markdownDocTitle: parsed.firstHeadingTitle,
+      markdownCells: nextCells,
+    });
+  },
+
+  addMarkdownCell: (kind, atIndex) => {
+    set((state) => {
+      const newCell: MarkdownDocCell = {
+        id: crypto.randomUUID(),
+        kind,
+        content: kind === 'code' ? '' : kind === 'screenshot' ? '' : '',
+        language: kind === 'code' ? 'text' : undefined,
+        screenshotUrl: kind === 'screenshot' ? null : undefined,
+      };
+      const next = [...state.markdownCells];
+      const clamped = Math.max(0, Math.min(atIndex, next.length));
+      next.splice(clamped, 0, newCell);
+      return { markdownCells: next };
+    });
+  },
+
+  updateMarkdownCell: (id, patch) => {
+    set((state) => ({
+      markdownCells: state.markdownCells.map((cell) =>
+        cell.id === id ? { ...cell, ...patch } : cell
+      ),
+    }));
+  },
+
+  attachCellScreenshot: (id, file) => {
+    const url = URL.createObjectURL(file);
+    set((state) => ({
+      markdownCells: state.markdownCells.map((cell) => {
+        if (cell.id !== id) return cell;
+        if (cell.screenshotUrl && cell.screenshotUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(cell.screenshotUrl);
+        }
+        return { ...cell, screenshotUrl: url };
+      }),
+    }));
+  },
+
+  removeCellScreenshot: (id) => {
+    set((state) => ({
+      markdownCells: state.markdownCells.map((cell) => {
+        if (cell.id !== id) return cell;
+        if (cell.screenshotUrl && cell.screenshotUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(cell.screenshotUrl);
+        }
+        return { ...cell, screenshotUrl: null };
+      }),
+    }));
+  },
+
+  deleteMarkdownCell: (id) => {
+    set((state) => {
+      const target = state.markdownCells.find((c) => c.id === id);
+      if (target?.screenshotUrl && target.screenshotUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.screenshotUrl);
+      }
+      return {
+        markdownCells: state.markdownCells.filter((c) => c.id !== id),
+      };
+    });
+  },
+
+  moveMarkdownCell: (id, direction) => {
+    set((state) => {
+      const idx = state.markdownCells.findIndex((c) => c.id === id);
+      if (idx === -1) return state;
+      const target = direction === 'up' ? idx - 1 : idx + 1;
+      if (target < 0 || target >= state.markdownCells.length) return state;
+      const next = [...state.markdownCells];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return { markdownCells: next };
+    });
+  },
+
+  clearMarkdownDoc: () => {
+    const prev = get().markdownCells;
+    prev.forEach((c) => {
+      if (c.screenshotUrl && c.screenshotUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(c.screenshotUrl);
+      }
+    });
+    set({ rawMarkdown: '', markdownDocTitle: '', markdownCells: [] });
+  },
   pdfFile: null,
   showPdfViewer: localStorage.getItem('labsheet-show-pdf-viewer') === 'true',
 

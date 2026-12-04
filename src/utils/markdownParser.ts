@@ -1,4 +1,4 @@
-import { LabQuestion, LabMetadata } from '../store';
+import { LabQuestion, LabMetadata, MarkdownDocCell } from '../store';
 import { stripHtmlBreaks, stripInlineMarkdown } from './markdownFormatter';
 
 export interface MarkdownParseResult {
@@ -413,6 +413,245 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
 /**
  * Generates sample markdown demonstrating headers, questions, and code blocks.
  */
+export interface MarkdownDocParseResult {
+  metadataUpdates: Partial<LabMetadata>;
+  firstHeadingTitle: string;
+  cells: MarkdownDocCell[];
+}
+
+/**
+ * Parses Markdown into a normal document sequence of editable text, code, and screenshot cells
+ * without forcing Lab-Sheet question prefixes or section banners.
+ */
+export function parseMarkdownToDocCells(markdown: string): MarkdownDocParseResult {
+  const metadataUpdates: Partial<LabMetadata> = {};
+  let content = markdown.trim();
+
+  // Extract optional YAML frontmatter
+  const frontmatterMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  if (frontmatterMatch) {
+    const yaml = frontmatterMatch[1];
+    content = content.slice(frontmatterMatch[0].length).trim();
+
+    for (const line of yaml.split(/\r?\n/)) {
+      const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+      if (kv) {
+        const key = kv[1].toLowerCase().replace(/[-_]/g, '');
+        const val = kv[2].trim().replace(/^['"]|['"]$/g, '');
+        if (key === 'labnumber' || key === 'lab' || key === 'number' || key === 'sheetnumber') {
+          metadataUpdates.labNumber = val;
+        } else if (key === 'title' || key === 'labtitle') {
+          metadataUpdates.title = val;
+        } else if (key === 'coursecode' || key === 'course') {
+          metadataUpdates.courseCode = val;
+        } else if (key === 'coursetitle') {
+          metadataUpdates.courseTitle = val;
+        } else if (key === 'studentname' || key === 'name' || key === 'author') {
+          metadataUpdates.studentName = val;
+        } else if (key === 'rollnumber' || key === 'roll' || key === 'rollno') {
+          metadataUpdates.rollNumber = val;
+        } else if (key === 'semester' || key === 'sem') {
+          metadataUpdates.semester = val;
+        } else if (key === 'academicyear' || key === 'year') {
+          metadataUpdates.academicYear = val;
+        } else if (key === 'batch') {
+          metadataUpdates.batch = val;
+        } else if (key === 'campus') {
+          metadataUpdates.campus = val;
+        } else if (key === 'coordinatorname' || key === 'coordinator' || key === 'faculty') {
+          metadataUpdates.coordinatorName = val;
+        } else if (key === 'assignmenttype' || key === 'type') {
+          metadataUpdates.assignmentType = val;
+        } else if (key === 'dateofsubmission' || key === 'date') {
+          metadataUpdates.dateOfSubmission = val;
+        }
+      }
+    }
+  }
+
+  const cells: MarkdownDocCell[] = [];
+  let firstHeadingTitle = metadataUpdates.title || '';
+
+  if (!content) {
+    return { metadataUpdates, firstHeadingTitle, cells };
+  }
+
+  const lines = content.split(/\r?\n/);
+  let i = 0;
+  let textBuf: string[] = [];
+
+  const flushText = () => {
+    const joined = textBuf.join('\n').trim();
+    textBuf = [];
+    if (joined) {
+      cells.push({
+        id: crypto.randomUUID(),
+        kind: 'text',
+        content: joined,
+      });
+    }
+  };
+
+  while (i < lines.length) {
+    const rawLine = lines[i];
+    const cleanLine = stripHtmlBreaks(rawLine);
+    const trimmed = cleanLine.trim();
+
+    // 1. Code fence (``` or ~~~)
+    const fenceMatch = rawLine.match(/^(\s*)(```|~~~)(.*)$/);
+    if (fenceMatch) {
+      flushText();
+      const fenceIndent = fenceMatch[1];
+      const fenceMarker = fenceMatch[2];
+      const language = fenceMatch[3].trim();
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length) {
+        if (lines[i].trim().startsWith(fenceMarker)) {
+          i++;
+          break;
+        }
+        let codeLine = lines[i];
+        if (fenceIndent.length > 0 && codeLine.startsWith(fenceIndent)) {
+          codeLine = codeLine.slice(fenceIndent.length);
+        }
+        codeLines.push(codeLine);
+        i++;
+      }
+      cells.push({
+        id: crypto.randomUUID(),
+        kind: 'code',
+        language,
+        content: codeLines.join('\n').trimEnd(),
+      });
+      continue;
+    }
+
+    // 2. Blank line separates text blocks into individual editable cells
+    if (!trimmed) {
+      flushText();
+      i++;
+      continue;
+    }
+
+    // 3. Heading (# .. ######) — stays in document as its own heading cell
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
+    if (headingMatch) {
+      flushText();
+      if (headingMatch[1].length === 1 && !firstHeadingTitle) {
+        firstHeadingTitle = stripInlineMarkdown(headingMatch[2].trim(), 'html');
+        if (!metadataUpdates.title) {
+          metadataUpdates.title = firstHeadingTitle;
+        }
+      }
+      cells.push({
+        id: crypto.randomUUID(),
+        kind: 'text',
+        content: `${headingMatch[1]} ${headingMatch[2].trim()}`,
+      });
+      i++;
+      continue;
+    }
+
+    // 4. Horizontal rule (---, ***, ___)
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushText();
+      cells.push({
+        id: crypto.randomUUID(),
+        kind: 'text',
+        content: '---',
+      });
+      i++;
+      continue;
+    }
+
+    // 5. Block math ($$ ... $$)
+    if (trimmed.startsWith('$$')) {
+      flushText();
+      if (trimmed.length > 4 && trimmed.endsWith('$$')) {
+        cells.push({
+          id: crypto.randomUUID(),
+          kind: 'text',
+          content: trimmed,
+        });
+        i++;
+        continue;
+      }
+      const mathLines: string[] = [trimmed];
+      i++;
+      while (i < lines.length) {
+        const l = lines[i].trim();
+        mathLines.push(l);
+        i++;
+        if (l.endsWith('$$')) break;
+      }
+      cells.push({
+        id: crypto.randomUUID(),
+        kind: 'text',
+        content: mathLines.join('\n'),
+      });
+      continue;
+    }
+
+    // 6. Blockquote (> ...)
+    if (trimmed.startsWith('>')) {
+      flushText();
+      const quoteLines: string[] = [];
+      while (i < lines.length) {
+        const qTrimmed = lines[i].trim();
+        if (!qTrimmed.startsWith('>')) break;
+        const inner = stripHtmlBreaks(qTrimmed.replace(/^>\s?/, '')).trim();
+        if (inner || (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] !== '')) {
+          quoteLines.push(inner);
+        }
+        i++;
+      }
+      while (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] === '') {
+        quoteLines.pop();
+      }
+      if (quoteLines.length > 0) {
+        const isScreenshotPlaceholder = /screenshot\s*placeholder/i.test(quoteLines.join('\n'));
+        if (isScreenshotPlaceholder) {
+          cells.push({
+            id: crypto.randomUUID(),
+            kind: 'screenshot',
+            content: quoteLines.map((l) => stripInlineMarkdown(l, 'html')).filter(Boolean).join('\n'),
+            screenshotUrl: null,
+          });
+        } else {
+          cells.push({
+            id: crypto.randomUUID(),
+            kind: 'text',
+            content: quoteLines.map((l) => (l ? `> ${l}` : '>')).join('\n'),
+          });
+        }
+      }
+      continue;
+    }
+
+    // 7. Standalone image ![alt](url)
+    const imgMatch = trimmed.match(/^!\[(.*?)\]\((.*?)\)$/);
+    if (imgMatch) {
+      flushText();
+      cells.push({
+        id: crypto.randomUUID(),
+        kind: 'screenshot',
+        content: imgMatch[1].trim(),
+        screenshotUrl: imgMatch[2].trim() || null,
+      });
+      i++;
+      continue;
+    }
+
+    // 8. Normal text / list / table line
+    textBuf.push(cleanLine.trimEnd());
+    i++;
+  }
+
+  flushText();
+  return { metadataUpdates, firstHeadingTitle, cells };
+}
+
 export const SAMPLE_MARKDOWN = `---
 labNumber: "1"
 title: "Linux System Calls & Process Management"

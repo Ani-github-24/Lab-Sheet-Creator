@@ -1,6 +1,6 @@
 import React from 'react';
 import { Document, Page, Text, View, StyleSheet, Image } from '@react-pdf/renderer';
-import { LabMetadata, LabQuestion } from '../store';
+import { LabMetadata, LabQuestion, MarkdownDocCell } from '../store';
 import {
   formatLatexMath,
   InlineSpan,
@@ -141,11 +141,54 @@ const styles = StyleSheet.create({
     lineHeight: 1.45,
     marginBottom: 5,
   },
-  minorHeading: {
-    fontSize: 11.5,
-    marginTop: 6,
-    marginBottom: 5,
+  h1Heading: {
+    fontSize: 18,
+    marginTop: 4,
+    marginBottom: 8,
+    paddingBottom: 4,
+    borderBottomWidth: 1.5,
+    borderBottomColor: '#0f172a',
+    borderBottomStyle: 'solid',
+    color: '#0f172a',
+  },
+  h2Heading: {
+    fontSize: 14,
+    marginTop: 12,
+    marginBottom: 6,
+    paddingBottom: 2,
+    borderBottomWidth: 0.75,
+    borderBottomColor: '#cbd5e1',
+    borderBottomStyle: 'solid',
+    color: '#0f172a',
+  },
+  h3Heading: {
+    fontSize: 12,
+    marginTop: 8,
+    marginBottom: 4,
     color: '#111827',
+  },
+  minorHeading: {
+    fontSize: 11,
+    marginTop: 6,
+    marginBottom: 4,
+    color: '#111827',
+  },
+  docPage: {
+    flexDirection: 'column',
+    backgroundColor: '#ffffff',
+    padding: 40,
+    fontSize: 11,
+    color: '#1f2937',
+  },
+  docCellWrapper: {
+    marginBottom: 6,
+  },
+  captionText: {
+    fontSize: 9,
+    color: '#475569',
+    textAlign: 'center',
+    marginTop: 4,
+    marginBottom: 4,
   },
   hrLine: {
     borderBottomWidth: 1,
@@ -398,13 +441,28 @@ const PdfBlocks: React.FC<PdfBlocksProps> = ({ blocks, baseFont, hasScreenshot }
         }
 
         if (block.type === 'heading') {
+          const headingStyle =
+            block.level === 1
+              ? styles.h1Heading
+              : block.level === 2
+                ? styles.h2Heading
+                : block.level === 3
+                  ? styles.h3Heading
+                  : styles.minorHeading;
+          const headingFontSize =
+            block.level === 1 ? 18 : block.level === 2 ? 14 : block.level === 3 ? 12 : 11;
           return (
             <Text
               key={idx}
-              style={[styles.minorHeading, { fontFamily: boldFont }]}
+              style={[headingStyle, { fontFamily: boldFont }]}
               minPresenceAhead={30}
             >
-              <PdfInlineText text={block.text} baseFont={baseFont} fontSize={11.5} forceBold />
+              <PdfInlineText
+                text={block.text}
+                baseFont={baseFont}
+                fontSize={headingFontSize}
+                forceBold
+              />
             </Text>
           );
         }
@@ -576,11 +634,13 @@ const PdfBlocks: React.FC<PdfBlocksProps> = ({ blocks, baseFont, hasScreenshot }
 interface LabDocumentProps {
   metadata: LabMetadata;
   questions: LabQuestion[];
+  docCells?: MarkdownDocCell[];
 }
 
-const LabDocument: React.FC<LabDocumentProps> = ({ metadata, questions }) => {
+const LabDocument: React.FC<LabDocumentProps> = ({ metadata, questions, docCells }) => {
   const baseFont = metadata.fontFamily || 'Helvetica';
   const boldFont = { fontFamily: getBoldFont(baseFont) };
+  const isDocMode = Boolean(docCells && docCells.length > 0);
 
   return (
     <Document>
@@ -663,8 +723,69 @@ const LabDocument: React.FC<LabDocumentProps> = ({ metadata, questions }) => {
         </Page>
       ) : null}
 
+      {/* Normal Markdown Document Pages */}
+      {isDocMode ? (
+        <Page size="A4" style={[styles.docPage, { fontFamily: baseFont }]}>
+          <View>
+            {docCells!.map((cell) => {
+              if (cell.kind === 'code') {
+                return (
+                  <View
+                    key={cell.id}
+                    style={[styles.codeBlock, styles.docCellWrapper]}
+                    wrap={cell.content.split('\n').length > 20}
+                  >
+                    <Text style={styles.codeText}>
+                      {sanitizeForPdf(cell.content.replace(/\r\n/g, '\n').trimEnd())}
+                    </Text>
+                  </View>
+                );
+              }
+
+              if (cell.kind === 'screenshot') {
+                if (cell.screenshotUrl) {
+                  return (
+                    <View key={cell.id} style={styles.docCellWrapper} wrap={false}>
+                      <Image src={cell.screenshotUrl} style={styles.image} />
+                      {cell.content && !/screenshot\s*placeholder/i.test(cell.content) ? (
+                        <Text style={styles.captionText}>{sanitizeForPdf(cell.content)}</Text>
+                      ) : null}
+                    </View>
+                  );
+                }
+                if (cell.content.trim()) {
+                  const lines = cell.content.split('\n').filter((l) => l.trim());
+                  return (
+                    <View key={cell.id} style={styles.screenshotPlaceholderBox} wrap={false}>
+                      {lines.map((line, lIdx) => (
+                        <Text
+                          key={lIdx}
+                          style={lIdx === 0 ? styles.screenshotPlaceholderTitle : styles.screenshotPlaceholderSub}
+                        >
+                          {sanitizeForPdf(line)}
+                        </Text>
+                      ))}
+                    </View>
+                  );
+                }
+                return null;
+              }
+
+              // 'text' cell
+              const blocks = cell.content ? parseMarkdownBlocks(cell.content) : [];
+              if (blocks.length === 0) return null;
+              return (
+                <View key={cell.id} style={styles.docCellWrapper}>
+                  <PdfBlocks blocks={blocks} baseFont={baseFont} />
+                </View>
+              );
+            })}
+          </View>
+        </Page>
+      ) : null}
+
       {/* Questions Pages - Automatic multi-page wrapping for text, tables, math, and code blocks */}
-      {questions.length > 0 ? (
+      {!isDocMode && questions.length > 0 ? (
         <Page size="A4" style={[styles.page, { fontFamily: baseFont }]}>
           {/* Global Page Border rendered across all questions pages */}
           <View fixed style={styles.pageBorderFrame} />
@@ -769,8 +890,8 @@ const LabDocument: React.FC<LabDocumentProps> = ({ metadata, questions }) => {
         </Page>
       ) : null}
 
-      {/* Fallback empty page if both cover page is disabled and no questions exist */}
-      {!metadata.includeFrontPage && questions.length === 0 ? (
+      {/* Fallback empty page if cover page is disabled and no content exists */}
+      {!metadata.includeFrontPage && !isDocMode && questions.length === 0 ? (
         <Page size="A4" style={[styles.page, { fontFamily: baseFont }]}>
           <View style={styles.pageBorderFrame} />
         </Page>

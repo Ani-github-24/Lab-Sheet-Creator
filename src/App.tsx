@@ -4,7 +4,7 @@ import BuilderPanel from './components/BuilderPanel';
 import PdfViewerPanel from './components/PdfViewerPanel';
 import LabDocument from './components/LabDocument';
 import FrontPageEditor from './components/FrontPageEditor';
-import MarkdownConverter from './components/MarkdownConverter';
+import MarkdownDocumentPage from './components/MarkdownDocumentPage';
 import HistoryModal from './components/HistoryModal';
 import { useLabStore } from './store';
 import { getPdfFileName } from './utils/pdfFileName';
@@ -72,7 +72,6 @@ function formatSavedTime(ts: number | null): string {
 function App() {
   const [hasDownloaded, setHasDownloaded] = useState(false);
   const [showFeedbackDialog, setShowFeedbackDialog] = useState(false);
-  const [showMarkdownModal, setShowMarkdownModal] = useState(false);
   const [showCoverModal, setShowCoverModal] = useState(false);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   // Default with blank lab sheet as requested
@@ -83,8 +82,10 @@ function App() {
   const initializeStore = useLabStore((state) => state.initializeStore);
   const isInitialized = useLabStore((state) => state.isInitialized);
   const resetWorkspace = useLabStore((state) => state.resetWorkspace);
-  const isSetupComplete = useLabStore((state) => state.isSetupComplete);
+  const activePage = useLabStore((state) => state.activePage);
   const completeSetup = useLabStore((state) => state.completeSetup);
+  const goHome = useLabStore((state) => state.goHome);
+  const openMarkdownPage = useLabStore((state) => state.openMarkdownPage);
   const undo = useLabStore((state) => state.undo);
   const toggleFrontPage = useLabStore((state) => state.toggleFrontPage);
   const showPdfViewer = useLabStore((state) => state.showPdfViewer);
@@ -205,13 +206,18 @@ function App() {
       {/* Persistent Top Marquee Strip - never resets on typing or view change */}
       <MarqueeStrip />
 
-      {!isSetupComplete ? (
+      {activePage === 'home' ? (
         /* Home Page (Setup Screen) - Single screen, NO SCROLL! */
         <div className="flex-1 overflow-hidden flex flex-col">
           {/* Top Navigation Menu Bar with App Name */}
           <header className="px-6 py-3 flex items-center justify-between border-b border-black dark:border-white/20 bg-white dark:bg-[#1e293b] shrink-0 z-20">
-            {/* App Name in menu bar */}
-            <div className="flex items-center gap-3">
+            {/* Clickable App Name -> Home */}
+            <button
+              type="button"
+              onClick={goHome}
+              className="flex items-center gap-3 text-left cursor-pointer hover:opacity-80 transition-opacity"
+              title="Home"
+            >
               <div className="w-9 h-9 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] flex items-center justify-center font-display font-extrabold text-lg text-black dark:text-white">
                 ⚡
               </div>
@@ -223,7 +229,7 @@ function App() {
                   Paper Edition
                 </span>
               </div>
-            </div>
+            </button>
 
             {/* Cover Page Options, History & Dark Mode in Menu Bar */}
             <div className="flex items-center gap-2">
@@ -334,10 +340,13 @@ function App() {
                 )}
               </button>
 
-              {/* Option 2: Paste Markdown */}
+              {/* Option 2: Paste Markdown (takes user straight to full-screen .md editor page) */}
               <button
                 type="button"
-                onClick={() => setHomeMode('markdown')}
+                onClick={() => {
+                  setHomeMode('markdown');
+                  openMarkdownPage();
+                }}
                 className={`p-4 rounded-[22px] border border-black dark:border-white/30 text-left transition-all relative flex flex-col justify-between cursor-pointer ${
                   homeMode === 'markdown'
                     ? 'bg-[#e9ccff] text-black ring-2 ring-black dark:ring-white'
@@ -348,16 +357,14 @@ function App() {
                   <div className="w-8 h-8 rounded-full bg-black text-white border border-black flex items-center justify-center font-bold text-xs mb-2.5">
                     📝
                   </div>
-                  <h4 className="font-bold text-sm tracking-tight">Paste Markdown</h4>
+                  <h4 className="font-bold text-sm tracking-tight">Markdown (.md)</h4>
                   <p className="text-[11px] opacity-75 mt-1 leading-relaxed font-medium">
-                    Paste .md text with code blocks. Generates PDF with front page or loads into editor.
+                    Full-screen Markdown to document editor. Edit text, insert screenshots anywhere, optional front page.
                   </p>
                 </div>
-                {homeMode === 'markdown' && (
-                  <span className="mt-2.5 inline-flex items-center text-[11px] font-bold uppercase tracking-[0.032em]">
-                    ● Selected
-                  </span>
-                )}
+                <span className="mt-2.5 inline-flex items-center text-[11px] font-bold uppercase tracking-[0.032em]">
+                  Open Full-Screen →
+                </span>
               </button>
 
               {/* Option 3: PDF to Highlight */}
@@ -417,10 +424,10 @@ function App() {
 
               {homeMode === 'markdown' && (
                 <button
-                  onClick={() => setShowMarkdownModal(true)}
+                  onClick={openMarkdownPage}
                   className="w-full bg-black hover:bg-neutral-800 text-white font-bold tracking-[0.032em] uppercase py-3.5 px-8 rounded-full border border-black dark:border-white/30 transition-all active:scale-[0.99] text-sm flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <span>Open Markdown (.md) Converter</span>
+                  <span>Open Full-Screen Markdown (.md) Editor</span>
                   <span className="text-base">→</span>
                 </button>
               )}
@@ -437,55 +444,14 @@ function App() {
           </div>
         </main>
 
-        {/* Cover Page Details Modal */}
-        {showCoverModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-2xs p-4">
-            <div className="bg-white dark:bg-[#1e293b] rounded-[28px] border border-black dark:border-white/20 max-w-2xl w-full p-6 sm:p-8 overflow-hidden max-h-[90vh] flex flex-col text-black dark:text-white">
-              <div className="flex items-center justify-between pb-3 border-b border-black dark:border-white/10 shrink-0">
-                <div className="flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#55db9c] border border-black"></span>
-                  <h3 className="font-display font-extrabold text-xl uppercase tracking-tight">
-                    EDIT UNIVERSITY COVER DETAILS
-                  </h3>
-                </div>
-                <button
-                  onClick={() => setShowCoverModal(false)}
-                  className="w-8 h-8 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#fb4903] hover:text-white flex items-center justify-center font-bold text-xs cursor-pointer transition-colors"
-                  aria-label="Close dialog"
-                >
-                  ✕
-                </button>
-              </div>
-
-              <div className="overflow-y-auto py-4 flex-1">
-                <FrontPageEditor initiallyOpen={true} />
-              </div>
-
-              <div className="pt-3 border-t border-black dark:border-white/10 flex justify-end">
-                <button
-                  onClick={() => setShowCoverModal(false)}
-                  className="px-6 py-2.5 rounded-full border border-black dark:border-white/30 bg-black text-white hover:bg-neutral-800 text-xs font-bold uppercase tracking-[0.032em] cursor-pointer"
-                >
-                  Save & Done
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Markdown Modal when chosen from home */}
-        {showMarkdownModal && (
-          <MarkdownConverter
-            variant="modal"
-            onClose={() => setShowMarkdownModal(false)}
-            onSuccessOpenEditor={() => {
-              setShowPdfViewer(false);
-              setShowMarkdownModal(false);
-              completeSetup();
-            }}
-          />
-        )}
         </div>
+      ) : activePage === 'markdown' ? (
+        /* Full-Screen Markdown to Document Page */
+        <MarkdownDocumentPage
+          onOpenCoverModal={() => setShowCoverModal(true)}
+          onOpenHistoryModal={() => setShowHistoryModal(true)}
+          darkModeToggle={<DarkModeToggle />}
+        />
       ) : (
         /* Interactive Editor Workspace */
         <div className="flex-1 flex overflow-hidden">
@@ -500,7 +466,12 @@ function App() {
             <div className="bg-white dark:bg-[#1e293b] border-b border-black dark:border-white/20 z-10 sticky top-0 shrink-0">
               {/* Top row: Brand, Info, Auto-Save & Dark Mode Toggle */}
               <div className="flex justify-between items-center px-6 py-3 border-b border-black/10 dark:border-white/10">
-                <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={goHome}
+                  className="flex items-center gap-3 text-left cursor-pointer hover:opacity-80 transition-opacity"
+                  title="Return to Home Page"
+                >
                   <div className="w-8 h-8 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] flex items-center justify-center font-display font-extrabold text-sm text-black dark:text-white">
                     ⚡
                   </div>
@@ -512,7 +483,7 @@ function App() {
                       Lab {metadata.labNumber || '1'} • {metadata.courseCode || 'Course'} • {questions.length} Questions
                     </p>
                   </div>
-                </div>
+                </button>
 
                 {/* Auto-Save Status Pill & Dark Mode Toggle */}
                 <div className="flex items-center gap-2">
@@ -567,14 +538,14 @@ function App() {
                     <span>{showPdfViewer ? 'PDF Panel: ON' : '+ Add PDF to Highlight'}</span>
                   </button>
 
-                  {/* Paste Markdown button */}
+                  {/* Paste Markdown button -> opens Full-Screen Markdown Editor */}
                   <button
-                    onClick={() => setShowMarkdownModal(true)}
+                    onClick={openMarkdownPage}
                     className="px-3.5 py-1.5 rounded-full text-xs font-bold tracking-[0.032em] uppercase border border-black dark:border-white/30 bg-white dark:bg-[#334155] text-black dark:text-white hover:bg-[#e9ccff] dark:hover:bg-[#475569] transition-all cursor-pointer flex items-center gap-1.5"
-                    title="Paste Markdown notes or convert to PDF"
+                    title="Open full-screen Markdown (.md) editor"
                   >
                     <span>📝</span>
-                    <span>Paste .md</span>
+                    <span>Markdown (.md)</span>
                   </button>
 
                   {/* History & Snapshots button */}
@@ -732,18 +703,46 @@ function App() {
             </div>
           )}
 
-          {/* Markdown Import Modal (Workspace) */}
-          {showMarkdownModal && (
-            <MarkdownConverter
-              variant="modal"
-              onClose={() => setShowMarkdownModal(false)}
-              onSuccessOpenEditor={() => setShowMarkdownModal(false)}
-            />
-          )}
         </div>
       )}
 
-      {/* History & Auto-Save Modal (shared across Home & Workspace) */}
+      {/* Cover Page Details Modal (shared across Home, Markdown Page & Workspace) */}
+      {showCoverModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-2xs p-4">
+          <div className="bg-white dark:bg-[#1e293b] rounded-[28px] border border-black dark:border-white/20 max-w-2xl w-full p-6 sm:p-8 overflow-hidden max-h-[90vh] flex flex-col text-black dark:text-white">
+            <div className="flex items-center justify-between pb-3 border-b border-black dark:border-white/10 shrink-0">
+              <div className="flex items-center gap-2">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#55db9c] border border-black"></span>
+                <h3 className="font-display font-extrabold text-xl uppercase tracking-tight">
+                  EDIT UNIVERSITY COVER DETAILS
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowCoverModal(false)}
+                className="w-8 h-8 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#fb4903] hover:text-white flex items-center justify-center font-bold text-xs cursor-pointer transition-colors"
+                aria-label="Close dialog"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="overflow-y-auto py-4 flex-1">
+              <FrontPageEditor initiallyOpen={true} />
+            </div>
+
+            <div className="pt-3 border-t border-black dark:border-white/10 flex justify-end">
+              <button
+                onClick={() => setShowCoverModal(false)}
+                className="px-6 py-2.5 rounded-full border border-black dark:border-white/30 bg-black text-white hover:bg-neutral-800 text-xs font-bold uppercase tracking-[0.032em] cursor-pointer"
+              >
+                Save & Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* History & Auto-Save Modal (shared across Home, Markdown Page & Workspace) */}
       {showHistoryModal && (
         <HistoryModal onClose={() => setShowHistoryModal(false)} />
       )}
