@@ -1,4 +1,4 @@
-import React, { ClipboardEvent, useMemo, useRef, useState } from 'react';
+import React, { ClipboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { PDFDownloadLink } from '@react-pdf/renderer';
 import { LabMetadata, MarkdownDocCell, useLabStore } from '../store';
 import LabDocument from './LabDocument';
@@ -311,15 +311,57 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
   const toggleFrontPage = useLabStore((state) => state.toggleFrontPage);
   const goHome = useLabStore((state) => state.goHome);
   const historyEntries = useLabStore((state) => state.historyEntries);
+  const lastSavedAt = useLabStore((state) => state.lastSavedAt);
+  const isSaving = useLabStore((state) => state.isSaving);
+  const localSyncStatus = useLabStore((state) => state.localSyncStatus);
+  const saveHistorySnapshot = useLabStore((state) => state.saveHistorySnapshot);
   const rawMarkdown = useLabStore((state) => state.rawMarkdown);
   const markdownDocTitle = useLabStore((state) => state.markdownDocTitle);
   const markdownCells = useLabStore((state) => state.markdownCells);
+  const pastMarkdown = useLabStore((state) => state.pastMarkdown);
+  const futureMarkdown = useLabStore((state) => state.futureMarkdown);
+  const undoMarkdown = useLabStore((state) => state.undoMarkdown);
+  const redoMarkdown = useLabStore((state) => state.redoMarkdown);
   const setRawMarkdownAndParse = useLabStore((state) => state.setRawMarkdownAndParse);
   const addMarkdownCell = useLabStore((state) => state.addMarkdownCell);
   const clearMarkdownDoc = useLabStore((state) => state.clearMarkdownDoc);
 
   const [viewMode, setViewMode] = useState<'split' | 'raw' | 'document'>('split');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const rawTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Keyboard Undo / Redo for Markdown editor (Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key !== 'z' && key !== 'y') return;
+
+      const active = document.activeElement;
+      const isRawTextarea = active === rawTextareaRef.current;
+      const isFormField =
+        active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+
+      // Let inline cell textareas / modal inputs handle their own typing undo;
+      // route Raw .md textarea & page-level Ctrl+Z / Ctrl+Y through our store Undo/Redo
+      if (isFormField && !isRawTextarea) return;
+
+      if (key === 'z' && !e.shiftKey) {
+        if (pastMarkdown.length > 0) {
+          e.preventDefault();
+          undoMarkdown();
+        }
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        if (futureMarkdown.length > 0) {
+          e.preventDefault();
+          redoMarkdown();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pastMarkdown.length, futureMarkdown.length, undoMarkdown, redoMarkdown]);
 
   const effectiveMetadata: LabMetadata = useMemo(
     () => ({
@@ -344,7 +386,12 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
     try {
       const text = await navigator.clipboard.readText();
       if (text) {
-        setRawMarkdownAndParse(text);
+        setRawMarkdownAndParse(text, {
+          saveSnapshotBefore:
+            rawMarkdown.trim() || markdownCells.length > 0
+              ? `Before Paste (${markdownDocTitle || 'Markdown'})`
+              : undefined,
+        });
       }
     } catch (err) {
       console.warn('Clipboard read error:', err);
@@ -353,7 +400,12 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
 
   const handleUploadMdFile = async (file: File) => {
     const text = await file.text();
-    setRawMarkdownAndParse(text);
+    setRawMarkdownAndParse(text, {
+      saveSnapshotBefore:
+        rawMarkdown.trim() || markdownCells.length > 0
+          ? `Before Open ${file.name}`
+          : undefined,
+    });
   };
 
   const hasContent = markdownCells.length > 0;
@@ -434,12 +486,54 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
               </button>
             )}
 
+            {/* Undo & Redo Controls */}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={pastMarkdown.length === 0}
+                onClick={undoMarkdown}
+                className={`px-2.5 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-colors ${
+                  pastMarkdown.length === 0
+                    ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/35 dark:text-white/35 border-black/30 cursor-not-allowed'
+                    : 'bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:text-black text-black dark:text-white cursor-pointer'
+                }`}
+                title="Undo last change (Ctrl+Z)"
+              >
+                ↶ Undo
+              </button>
+              <button
+                type="button"
+                disabled={futureMarkdown.length === 0}
+                onClick={redoMarkdown}
+                className={`px-2.5 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-colors ${
+                  futureMarkdown.length === 0
+                    ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/35 dark:text-white/35 border-black/30 cursor-not-allowed'
+                    : 'bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:text-black text-black dark:text-white cursor-pointer'
+                }`}
+                title="Redo (Ctrl+Shift+Z / Ctrl+Y)"
+              >
+                ↷
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={onOpenHistoryModal}
-              className="px-3 py-1.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#e9ccff] dark:hover:bg-[#475569] text-black dark:text-white text-xs font-bold uppercase tracking-[0.032em] transition-colors cursor-pointer flex items-center gap-1"
+              className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-colors cursor-pointer flex items-center gap-1.5 ${
+                isSaving || localSyncStatus === 'syncing'
+                  ? 'bg-[#ffd731] text-black'
+                  : 'bg-white dark:bg-[#334155] hover:bg-[#e9ccff] dark:hover:bg-[#475569] text-black dark:text-white'
+              }`}
+              title={
+                lastSavedAt
+                  ? `Auto-saved at ${new Date(lastSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — Click to open History`
+                  : 'Open History & Auto-save Snapshots'
+              }
             >
-              <span>🕘</span>
+              <span>{isSaving || localSyncStatus === 'syncing' ? '●' : '🕘'}</span>
+              <span className="hidden sm:inline">
+                {isSaving || localSyncStatus === 'syncing' ? 'Saving...' : 'History'}
+              </span>
               {historyEntries.length > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-black text-white dark:bg-[#ffd731] dark:text-black text-[10px] leading-none">
                   {historyEntries.length}
@@ -463,6 +557,9 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
               {({ loading }) => (
                 <button
                   type="button"
+                  onClick={() => {
+                    saveHistorySnapshot(`Exported Markdown: ${effectiveMetadata.title}`).catch(console.error);
+                  }}
                   disabled={loading || !hasContent}
                   className={`px-4 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all flex items-center gap-1.5 ${
                     loading || !hasContent
@@ -522,7 +619,14 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
                 />
                 <button
                   type="button"
-                  onClick={() => setRawMarkdownAndParse(SAMPLE_MARKDOWN.trim())}
+                  onClick={() =>
+                    setRawMarkdownAndParse(SAMPLE_MARKDOWN.trim(), {
+                      saveSnapshotBefore:
+                        rawMarkdown.trim() || markdownCells.length > 0
+                          ? `Before Load Sample (${markdownDocTitle || 'Markdown'})`
+                          : undefined,
+                    })
+                  }
                   className="px-3 py-1 rounded-full border border-black dark:border-white/30 bg-[#e9ccff] dark:bg-[#581c87] text-black dark:text-white text-[11px] font-bold uppercase cursor-pointer"
                 >
                   ★ Sample
@@ -530,7 +634,15 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
                 {(rawMarkdown || hasContent) && (
                   <button
                     type="button"
-                    onClick={clearMarkdownDoc}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          'Clear all Markdown text and screenshots? A backup snapshot will be saved in History and you can also press Undo.'
+                        )
+                      ) {
+                        clearMarkdownDoc();
+                      }
+                    }}
                     className="px-3 py-1 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#fb4903] hover:text-white text-black dark:text-white text-[11px] font-bold uppercase cursor-pointer"
                   >
                     Clear
@@ -540,6 +652,7 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
             </div>
 
             <textarea
+              ref={rawTextareaRef}
               value={rawMarkdown}
               onChange={(e) => setRawMarkdownAndParse(e.target.value)}
               placeholder={`Paste your Markdown (.md) here...

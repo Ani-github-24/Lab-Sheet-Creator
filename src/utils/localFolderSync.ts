@@ -1,8 +1,9 @@
-import { db, DBHistoryEntry, DBMetadata, DBQuestion, DBCoursePreset } from '../db';
+import { db, DBHistoryEntry, DBMetadata, DBQuestion, DBCoursePreset, DBMarkdownDocCell, DBMarkdownDocState } from '../db';
 import type { LabMetadata, CoursePreset } from '../store';
 
 export const VAULT_FILE_NAME = 'lab-sheet-vault.json';
 export const LOCAL_FOLDER_SETTING_KEY = 'localSyncFolder';
+export const ACTIVE_MARKDOWN_SETTING_KEY = 'activeMarkdownDoc';
 
 // Minimal File System Access API types not always included in default TypeScript DOM lib
 export type FolderPermissionState = 'granted' | 'prompt' | 'denied';
@@ -34,6 +35,22 @@ export interface SerializedMetadata extends LabMetadata {
   logoDataUrl?: string | null;
 }
 
+export interface SerializedMarkdownCell {
+  id: string;
+  order: number;
+  kind: 'text' | 'code' | 'screenshot';
+  content: string;
+  language?: string;
+  imageDataUrl: string | null;
+}
+
+export interface SerializedMarkdownDoc {
+  rawMarkdown: string;
+  markdownDocTitle: string;
+  cells: SerializedMarkdownCell[];
+  updatedAt: number;
+}
+
 export interface SerializedHistoryEntry {
   id: string;
   label: string;
@@ -42,6 +59,10 @@ export interface SerializedHistoryEntry {
   updatedAt: number;
   metadata: SerializedMetadata;
   questions: SerializedQuestion[];
+  docMode?: 'lab' | 'markdown';
+  rawMarkdown?: string;
+  markdownDocTitle?: string;
+  markdownCells?: SerializedMarkdownCell[];
 }
 
 export interface LabVaultData {
@@ -51,6 +72,7 @@ export interface LabVaultData {
   questions: SerializedQuestion[];
   coursePresets: CoursePreset[];
   history: SerializedHistoryEntry[];
+  markdownDoc?: SerializedMarkdownDoc | null;
 }
 
 export function isFileSystemAccessSupported(): boolean {
@@ -110,12 +132,37 @@ function deserializeQuestions(questions: SerializedQuestion[]): DBQuestion[] {
   }));
 }
 
+async function serializeMarkdownCells(cells: DBMarkdownDocCell[]): Promise<SerializedMarkdownCell[]> {
+  return Promise.all(
+    cells.map(async (c, idx) => ({
+      id: c.id,
+      order: c.order ?? idx + 1,
+      kind: c.kind,
+      content: c.content,
+      language: c.language,
+      imageDataUrl: c.imageBlob ? await blobToDataUrl(c.imageBlob) : null,
+    }))
+  );
+}
+
+function deserializeMarkdownCells(cells: SerializedMarkdownCell[]): DBMarkdownDocCell[] {
+  return cells.map((c, idx) => ({
+    id: c.id,
+    order: c.order ?? idx + 1,
+    kind: c.kind,
+    content: c.content,
+    language: c.language,
+    imageBlob: c.imageDataUrl ? dataUrlToBlob(c.imageDataUrl) : null,
+  }));
+}
+
 export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promise<LabVaultData> {
-  const [dbMeta, dbQuestions, dbPresets, dbHistory] = await Promise.all([
+  const [dbMeta, dbQuestions, dbPresets, dbHistory, dbMdSetting] = await Promise.all([
     db.metadata.get(1),
     db.questions.orderBy('order').toArray(),
     db.coursePresets.toArray(),
     db.history.orderBy('updatedAt').reverse().toArray(),
+    db.settings.get(ACTIVE_MARKDOWN_SETTING_KEY),
   ]);
 
   const rawMeta: LabMetadata & { logoBlob?: Blob | null } = dbMeta
@@ -157,8 +204,22 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
         logoDataUrl: entry.metadata.logoBlob ? await blobToDataUrl(entry.metadata.logoBlob) : null,
       },
       questions: await serializeQuestions(entry.questions),
+      docMode: entry.docMode,
+      rawMarkdown: entry.rawMarkdown,
+      markdownDocTitle: entry.markdownDocTitle,
+      markdownCells: entry.markdownCells ? await serializeMarkdownCells(entry.markdownCells) : undefined,
     }))
   );
+
+  const rawMdState = dbMdSetting?.value as DBMarkdownDocState | undefined;
+  const serializedMarkdownDoc: SerializedMarkdownDoc | null = rawMdState
+    ? {
+        rawMarkdown: rawMdState.rawMarkdown || '',
+        markdownDocTitle: rawMdState.markdownDocTitle || '',
+        cells: await serializeMarkdownCells(rawMdState.cells || []),
+        updatedAt: rawMdState.updatedAt || Date.now(),
+      }
+    : null;
 
   return {
     version: 1,
@@ -172,6 +233,7 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
       faculty: p.faculty,
     })),
     history: serializedHistory,
+    markdownDoc: serializedMarkdownDoc,
   };
 }
 
@@ -208,10 +270,14 @@ export async function restoreVaultToDB(vault: LabVaultData): Promise<void> {
         logoBlob: entryLogoBlob,
       },
       questions: deserializeQuestions(entry.questions || []),
+      docMode: entry.docMode,
+      rawMarkdown: entry.rawMarkdown,
+      markdownDocTitle: entry.markdownDocTitle,
+      markdownCells: entry.markdownCells ? deserializeMarkdownCells(entry.markdownCells) : undefined,
     };
   });
 
-  await db.transaction('rw', [db.metadata, db.questions, db.coursePresets, db.history], async () => {
+  await db.transaction('rw', [db.metadata, db.questions, db.coursePresets, db.history, db.settings], async () => {
     await db.metadata.put(dbMeta);
 
     await db.questions.clear();
@@ -227,6 +293,18 @@ export async function restoreVaultToDB(vault: LabVaultData): Promise<void> {
     await db.history.clear();
     if (dbHistory.length > 0) {
       await db.history.bulkPut(dbHistory);
+    }
+
+    if (vault.markdownDoc) {
+      await db.settings.put({
+        key: ACTIVE_MARKDOWN_SETTING_KEY,
+        value: {
+          rawMarkdown: vault.markdownDoc.rawMarkdown || '',
+          markdownDocTitle: vault.markdownDoc.markdownDocTitle || '',
+          cells: deserializeMarkdownCells(vault.markdownDoc.cells || []),
+          updatedAt: vault.markdownDoc.updatedAt || Date.now(),
+        } satisfies DBMarkdownDocState,
+      });
     }
   });
 }

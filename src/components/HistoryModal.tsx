@@ -29,7 +29,6 @@ const HistoryModal: React.FC<HistoryModalProps> = ({ onClose }) => {
   const restoreHistoryEntry = useLabStore((state) => state.restoreHistoryEntry);
   const deleteHistoryEntry = useLabStore((state) => state.deleteHistoryEntry);
   const clearHistory = useLabStore((state) => state.clearHistory);
-  const completeSetup = useLabStore((state) => state.completeSetup);
 
   const localSyncStatus = useLabStore((state) => state.localSyncStatus);
   const localFolderName = useLabStore((state) => state.localFolderName);
@@ -60,7 +59,6 @@ const HistoryModal: React.FC<HistoryModalProps> = ({ onClose }) => {
   const handleRestore = async (entry: HistoryEntrySummary) => {
     setBusyId(entry.id);
     await restoreHistoryEntry(entry.id);
-    completeSetup();
     setBusyId(null);
     onClose();
   };
@@ -330,6 +328,11 @@ const HistoryModal: React.FC<HistoryModalProps> = ({ onClose }) => {
                       >
                         {entry.kind === 'autosave' ? 'Auto-Save' : 'Snapshot'}
                       </span>
+                      {entry.docMode === 'markdown' && (
+                        <span className="px-2 py-0.5 rounded-full border border-black bg-[#ffd731] text-black text-[10px] font-bold uppercase tracking-[0.032em]">
+                          Markdown
+                        </span>
+                      )}
                       <span className="font-bold text-sm truncate text-black dark:text-white">
                         {entry.label}
                       </span>
@@ -338,7 +341,11 @@ const HistoryModal: React.FC<HistoryModalProps> = ({ onClose }) => {
                     <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold uppercase tracking-[0.032em] text-black/60 dark:text-white/60">
                       <span>{formatTimestamp(entry.updatedAt)}</span>
                       <span>•</span>
-                      <span>{entry.questionCount} Questions</span>
+                      <span>
+                        {entry.docMode === 'markdown'
+                          ? `${entry.markdownCellCount ?? 0} Blocks`
+                          : `${entry.questionCount} Questions`}
+                      </span>
                       {entry.courseCode && (
                         <>
                           <span>•</span>

@@ -11,6 +11,22 @@ export interface DBQuestion {
   type?: 'question' | 'subheading';
 }
 
+export interface DBMarkdownDocCell {
+  id: string;
+  order: number;
+  kind: 'text' | 'code' | 'screenshot';
+  content: string;
+  language?: string;
+  imageBlob: Blob | null;
+}
+
+export interface DBMarkdownDocState {
+  rawMarkdown: string;
+  markdownDocTitle: string;
+  cells: DBMarkdownDocCell[];
+  updatedAt: number;
+}
+
 export interface DBMetadata extends LabMetadata {
   id: number;
   logoBlob?: Blob | null;
@@ -35,6 +51,10 @@ export interface DBHistoryEntry {
   updatedAt: number;
   metadata: DBHistoryMetadata;
   questions: DBQuestion[];
+  docMode?: 'lab' | 'markdown';
+  rawMarkdown?: string;
+  markdownDocTitle?: string;
+  markdownCells?: DBMarkdownDocCell[];
 }
 
 export interface DBSetting {

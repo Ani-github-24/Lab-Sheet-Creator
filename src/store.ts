@@ -1,6 +1,7 @@
 import { create } from 'zustand';
-import { db, DBQuestion, DBCoursePreset, DBHistoryEntry } from './db';
+import { db, DBQuestion, DBCoursePreset, DBHistoryEntry, DBMarkdownDocCell, DBMarkdownDocState } from './db';
 import {
+  ACTIVE_MARKDOWN_SETTING_KEY,
   DirectoryHandleWithPerms,
   LabVaultData,
   LOCAL_FOLDER_SETTING_KEY,
@@ -50,6 +51,13 @@ export interface MarkdownDocCell {
   content: string;
   language?: string;
   screenshotUrl?: string | null;
+  imageBlob?: Blob | null;
+}
+
+export interface MarkdownUndoSnapshot {
+  rawMarkdown: string;
+  markdownDocTitle: string;
+  markdownCells: MarkdownDocCell[];
 }
 
 export type ActivePage = 'home' | 'markdown' | 'workspace';
@@ -73,6 +81,8 @@ export interface HistoryEntrySummary {
   title: string;
   questionCount: number;
   includeFrontPage: boolean;
+  docMode?: 'lab' | 'markdown';
+  markdownCellCount?: number;
 }
 
 export type LocalSyncStatus =
@@ -102,7 +112,11 @@ export interface LabState {
   rawMarkdown: string;
   markdownDocTitle: string;
   markdownCells: MarkdownDocCell[];
-  setRawMarkdownAndParse: (md: string) => void;
+  pastMarkdown: MarkdownUndoSnapshot[];
+  futureMarkdown: MarkdownUndoSnapshot[];
+  undoMarkdown: () => void;
+  redoMarkdown: () => void;
+  setRawMarkdownAndParse: (md: string, options?: { saveSnapshotBefore?: string }) => void;
   addMarkdownCell: (kind: 'text' | 'code' | 'screenshot', atIndex: number) => void;
   updateMarkdownCell: (id: string, patch: Partial<MarkdownDocCell>) => void;
   attachCellScreenshot: (id: string, file: Blob) => void;
@@ -162,10 +176,103 @@ export interface LabState {
 }
 
 const AUTOSAVE_ENTRY_ID = 'autosave-current';
+const AUTOSAVE_MARKDOWN_ID = 'autosave-markdown';
+const ACTIVE_PAGE_SESSION_KEY = 'labsheet-active-page';
 const MAX_SNAPSHOTS = 30;
+const MAX_MARKDOWN_UNDO = 60;
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let markdownAutoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let lastMarkdownUndoAt = 0;
 let activeFolderHandle: DirectoryHandleWithPerms | null = null;
 let pendingConflictHandle: DirectoryHandleWithPerms | null = null;
+
+function cloneMarkdownCells(cells: MarkdownDocCell[]): MarkdownDocCell[] {
+  return cells.map((c) => ({ ...c }));
+}
+
+function makeMarkdownSnapshot(state: {
+  rawMarkdown: string;
+  markdownDocTitle: string;
+  markdownCells: MarkdownDocCell[];
+}): MarkdownUndoSnapshot {
+  return {
+    rawMarkdown: state.rawMarkdown,
+    markdownDocTitle: state.markdownDocTitle,
+    markdownCells: cloneMarkdownCells(state.markdownCells),
+  };
+}
+
+function recordMarkdownUndo(
+  state: LabState,
+  forceNew = true
+): { pastMarkdown: MarkdownUndoSnapshot[]; futureMarkdown: MarkdownUndoSnapshot[] } {
+  const now = Date.now();
+  if (!forceNew && now - lastMarkdownUndoAt < 900 && state.pastMarkdown.length > 0) {
+    return { pastMarkdown: state.pastMarkdown, futureMarkdown: [] };
+  }
+  lastMarkdownUndoAt = now;
+  const nextPast = [...state.pastMarkdown, makeMarkdownSnapshot(state)];
+  if (nextPast.length > MAX_MARKDOWN_UNDO) {
+    nextPast.shift();
+  }
+  return { pastMarkdown: nextPast, futureMarkdown: [] };
+}
+
+function cellsToDbCells(cells: MarkdownDocCell[]): DBMarkdownDocCell[] {
+  return cells.map((c, idx) => ({
+    id: c.id,
+    order: idx + 1,
+    kind: c.kind,
+    content: c.content,
+    language: c.language,
+    imageBlob: c.imageBlob ?? null,
+  }));
+}
+
+function dbCellsToCells(dbCells: DBMarkdownDocCell[]): MarkdownDocCell[] {
+  return dbCells.map((c) => ({
+    id: c.id,
+    kind: c.kind,
+    content: c.content,
+    language: c.language,
+    imageBlob: c.imageBlob ?? null,
+    screenshotUrl: c.imageBlob ? URL.createObjectURL(c.imageBlob) : null,
+  }));
+}
+
+async function persistMarkdownDocToDB() {
+  const state = useLabStore.getState();
+  const payload: DBMarkdownDocState = {
+    rawMarkdown: state.rawMarkdown,
+    markdownDocTitle: state.markdownDocTitle,
+    cells: cellsToDbCells(state.markdownCells),
+    updatedAt: Date.now(),
+  };
+  await db.settings.put({
+    key: ACTIVE_MARKDOWN_SETTING_KEY,
+    value: payload,
+  });
+}
+
+function scheduleMarkdownAutoSave() {
+  useLabStore.setState({ isSaving: true });
+  if (markdownAutoSaveTimer) clearTimeout(markdownAutoSaveTimer);
+  markdownAutoSaveTimer = setTimeout(async () => {
+    try {
+      await persistMarkdownDocToDB();
+      const s = useLabStore.getState();
+      if (s.rawMarkdown.trim() || s.markdownCells.length > 0) {
+        await persistHistoryRecord('autosave', undefined, 'markdown');
+      } else {
+        useLabStore.setState({ lastSavedAt: Date.now(), isSaving: false });
+        await syncVaultToActiveFolder();
+      }
+    } catch (err) {
+      console.error('Markdown auto-save failed:', err);
+      useLabStore.setState({ isSaving: false });
+    }
+  }, 500);
+}
 
 async function syncVaultToActiveFolder() {
   if (!activeFolderHandle) return;
@@ -202,11 +309,12 @@ async function reloadStoreStateFromDB(openWorkspace = false) {
     if (q.screenshotUrl) URL.revokeObjectURL(q.screenshotUrl);
   });
 
-  const [dbMetadata, dbQuestions, dbPresets, dbHistory] = await Promise.all([
+  const [dbMetadata, dbQuestions, dbPresets, dbHistory, dbMdSetting] = await Promise.all([
     db.metadata.get(1),
     db.questions.orderBy('order').toArray(),
     db.coursePresets.toArray(),
     db.history.orderBy('updatedAt').reverse().toArray(),
+    db.settings.get(ACTIVE_MARKDOWN_SETTING_KEY),
   ]);
 
   const loadedMetadata: LabMetadata = dbMetadata ? { ...defaultMetadata, ...dbMetadata } : { ...defaultMetadata };
@@ -237,10 +345,18 @@ async function reloadStoreStateFromDB(openWorkspace = false) {
   });
   const autosaveEntry = dbHistory.find((h) => h.kind === 'autosave');
 
+  const mdDocState = dbMdSetting?.value as DBMarkdownDocState | undefined;
+  const loadedMdCells = mdDocState?.cells ? dbCellsToCells(mdDocState.cells) : [];
+
   useLabStore.setState({
     metadata: loadedMetadata,
     questions: loadedQuestions,
     pastQuestions: [],
+    rawMarkdown: mdDocState?.rawMarkdown || '',
+    markdownDocTitle: mdDocState?.markdownDocTitle || '',
+    markdownCells: loadedMdCells,
+    pastMarkdown: [],
+    futureMarkdown: [],
     customCoursePresets: loadedPresets,
     historyEntries: dbHistory.map(toHistorySummary),
     lastSavedAt: autosaveEntry?.updatedAt ?? null,
@@ -259,9 +375,11 @@ function toHistorySummary(entry: DBHistoryEntry): HistoryEntrySummary {
     labNumber: entry.metadata.labNumber || '',
     courseCode: entry.metadata.courseCode || '',
     studentName: entry.metadata.studentName || '',
-    title: entry.metadata.title || '',
+    title: entry.docMode === 'markdown' ? (entry.markdownDocTitle || entry.metadata.title || '') : (entry.metadata.title || ''),
     questionCount: entry.questions.length,
     includeFrontPage: entry.metadata.includeFrontPage ?? true,
+    docMode: entry.docMode || 'lab',
+    markdownCellCount: entry.markdownCells?.length ?? 0,
   };
 }
 
@@ -319,13 +437,34 @@ async function refreshHistoryList() {
   useLabStore.setState({ historyEntries: all.map(toHistorySummary) });
 }
 
-async function persistHistoryRecord(kind: 'autosave' | 'snapshot', customLabel?: string) {
+async function persistHistoryRecord(
+  kind: 'autosave' | 'snapshot',
+  customLabel?: string,
+  explicitMode?: 'lab' | 'markdown'
+) {
   try {
     const now = Date.now();
+    const state = useLabStore.getState();
+    const docMode: 'lab' | 'markdown' =
+      explicitMode || (state.activePage === 'markdown' ? 'markdown' : 'lab');
     const { metadata, questions } = await buildCurrentHistoryPayload();
-    const id = kind === 'autosave' ? AUTOSAVE_ENTRY_ID : `snap-${now}-${Math.random().toString(36).slice(2, 7)}`;
-    const existing = kind === 'autosave' ? await db.history.get(AUTOSAVE_ENTRY_ID) : undefined;
-    const label = (customLabel && customLabel.trim()) || buildDefaultLabel(useLabStore.getState().metadata, kind);
+
+    const id =
+      kind === 'autosave'
+        ? docMode === 'markdown'
+          ? AUTOSAVE_MARKDOWN_ID
+          : AUTOSAVE_ENTRY_ID
+        : `snap-${now}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const existing = kind === 'autosave' ? await db.history.get(id) : undefined;
+    const defaultMdLabel = state.markdownDocTitle || 'Untitled Markdown Document';
+    const label =
+      (customLabel && customLabel.trim()) ||
+      (docMode === 'markdown'
+        ? kind === 'autosave'
+          ? `Auto-save (Markdown): ${defaultMdLabel}`
+          : `Markdown: ${defaultMdLabel}`
+        : buildDefaultLabel(state.metadata, kind));
 
     const entry: DBHistoryEntry = {
       id,
@@ -334,7 +473,15 @@ async function persistHistoryRecord(kind: 'autosave' | 'snapshot', customLabel?:
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       metadata,
-      questions,
+      questions: docMode === 'markdown' ? [] : questions,
+      docMode,
+      ...(docMode === 'markdown'
+        ? {
+            rawMarkdown: state.rawMarkdown,
+            markdownDocTitle: state.markdownDocTitle,
+            markdownCells: cellsToDbCells(state.markdownCells),
+          }
+        : {}),
     };
 
     await db.history.put(entry);
@@ -427,102 +574,175 @@ export const useLabStore = create<LabState>((set, get) => ({
   isInitialized: false,
   isSetupComplete: false,
   activePage: 'home',
-  completeSetup: () => set({ isSetupComplete: true, activePage: 'workspace' }),
-  goHome: () => set({ isSetupComplete: false, activePage: 'home' }),
-  openMarkdownPage: () => set({ isSetupComplete: false, activePage: 'markdown' }),
+  completeSetup: () => {
+    sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'workspace');
+    set({ isSetupComplete: true, activePage: 'workspace' });
+  },
+  goHome: () => {
+    sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'home');
+    set({ isSetupComplete: false, activePage: 'home' });
+  },
+  openMarkdownPage: () => {
+    sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'markdown');
+    set({ isSetupComplete: false, activePage: 'markdown' });
+  },
   rawMarkdown: '',
   markdownDocTitle: '',
   markdownCells: [],
+  pastMarkdown: [],
+  futureMarkdown: [],
 
-  setRawMarkdownAndParse: (md: string) => {
-    const prevCells = get().markdownCells;
-    const prevScreenshots = prevCells.filter((c) => c.kind === 'screenshot' && c.screenshotUrl);
-    const parsed = parseMarkdownToDocCells(md);
-
-    // Re-attach screenshots onto matching screenshot cells if still present
-    let shotIdx = 0;
-    const nextCells = parsed.cells.map((cell) => {
-      if (cell.kind === 'screenshot' && !cell.screenshotUrl && shotIdx < prevScreenshots.length) {
-        const reused = prevScreenshots[shotIdx++];
-        return { ...cell, screenshotUrl: reused.screenshotUrl };
-      }
-      return cell;
+  undoMarkdown: () => {
+    set((state) => {
+      if (state.pastMarkdown.length === 0) return state;
+      const nextPast = [...state.pastMarkdown];
+      const prev = nextPast.pop()!;
+      const currentSnap = makeMarkdownSnapshot(state);
+      const nextFuture = [currentSnap, ...state.futureMarkdown].slice(0, MAX_MARKDOWN_UNDO);
+      return {
+        rawMarkdown: prev.rawMarkdown,
+        markdownDocTitle: prev.markdownDocTitle,
+        markdownCells: cloneMarkdownCells(prev.markdownCells),
+        pastMarkdown: nextPast,
+        futureMarkdown: nextFuture,
+      };
     });
+    scheduleMarkdownAutoSave();
+  },
 
-    // Revoke any screenshot blob URLs that were not reused
-    const reusedSet = new Set(nextCells.map((c) => c.screenshotUrl).filter(Boolean));
-    prevScreenshots.forEach((c) => {
-      if (c.screenshotUrl && c.screenshotUrl.startsWith('blob:') && !reusedSet.has(c.screenshotUrl)) {
-        URL.revokeObjectURL(c.screenshotUrl);
-      }
+  redoMarkdown: () => {
+    set((state) => {
+      if (state.futureMarkdown.length === 0) return state;
+      const [nextSnap, ...restFuture] = state.futureMarkdown;
+      const currentSnap = makeMarkdownSnapshot(state);
+      const nextPast = [...state.pastMarkdown, currentSnap].slice(-MAX_MARKDOWN_UNDO);
+      return {
+        rawMarkdown: nextSnap.rawMarkdown,
+        markdownDocTitle: nextSnap.markdownDocTitle,
+        markdownCells: cloneMarkdownCells(nextSnap.markdownCells),
+        pastMarkdown: nextPast,
+        futureMarkdown: restFuture,
+      };
     });
+    scheduleMarkdownAutoSave();
+  },
 
-    set({
-      rawMarkdown: md,
-      markdownDocTitle: parsed.firstHeadingTitle,
-      markdownCells: nextCells,
+  setRawMarkdownAndParse: (md: string, options?: { saveSnapshotBefore?: string }) => {
+    const cur = get();
+    if (options?.saveSnapshotBefore && (cur.rawMarkdown.trim() || cur.markdownCells.length > 0)) {
+      persistHistoryRecord('snapshot', options.saveSnapshotBefore, 'markdown').catch(console.error);
+    }
+
+    set((state) => {
+      const isLargeJump =
+        Boolean(options?.saveSnapshotBefore) ||
+        Math.abs(md.length - state.rawMarkdown.length) > 12;
+      const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, isLargeJump);
+
+      const prevScreenshots = state.markdownCells.filter((c) => c.kind === 'screenshot' && c.screenshotUrl);
+      const parsed = parseMarkdownToDocCells(md);
+
+      let shotIdx = 0;
+      const nextCells = parsed.cells.map((cell) => {
+        if (cell.kind === 'screenshot' && !cell.screenshotUrl && shotIdx < prevScreenshots.length) {
+          const reused = prevScreenshots[shotIdx++];
+          return {
+            ...cell,
+            screenshotUrl: reused.screenshotUrl,
+            imageBlob: reused.imageBlob ?? null,
+          };
+        }
+        return cell;
+      });
+
+      return {
+        rawMarkdown: md,
+        markdownDocTitle: parsed.firstHeadingTitle,
+        markdownCells: nextCells,
+        pastMarkdown,
+        futureMarkdown,
+      };
     });
+    scheduleMarkdownAutoSave();
   },
 
   addMarkdownCell: (kind, atIndex) => {
     set((state) => {
+      const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
       const newCell: MarkdownDocCell = {
         id: crypto.randomUUID(),
         kind,
-        content: kind === 'code' ? '' : kind === 'screenshot' ? '' : '',
+        content: '',
         language: kind === 'code' ? 'text' : undefined,
         screenshotUrl: kind === 'screenshot' ? null : undefined,
+        imageBlob: null,
       };
       const next = [...state.markdownCells];
       const clamped = Math.max(0, Math.min(atIndex, next.length));
       next.splice(clamped, 0, newCell);
-      return { markdownCells: next };
+      return { markdownCells: next, pastMarkdown, futureMarkdown };
     });
+    scheduleMarkdownAutoSave();
   },
 
   updateMarkdownCell: (id, patch) => {
-    set((state) => ({
-      markdownCells: state.markdownCells.map((cell) =>
-        cell.id === id ? { ...cell, ...patch } : cell
-      ),
-    }));
+    set((state) => {
+      const target = state.markdownCells.find((c) => c.id === id);
+      const isLarge =
+        patch.content !== undefined &&
+        target !== undefined &&
+        Math.abs(patch.content.length - target.content.length) > 12;
+      const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, isLarge);
+      return {
+        markdownCells: state.markdownCells.map((cell) =>
+          cell.id === id ? { ...cell, ...patch } : cell
+        ),
+        pastMarkdown,
+        futureMarkdown,
+      };
+    });
+    scheduleMarkdownAutoSave();
   },
 
   attachCellScreenshot: (id, file) => {
     const url = URL.createObjectURL(file);
-    set((state) => ({
-      markdownCells: state.markdownCells.map((cell) => {
-        if (cell.id !== id) return cell;
-        if (cell.screenshotUrl && cell.screenshotUrl.startsWith('blob:')) {
-          URL.revokeObjectURL(cell.screenshotUrl);
-        }
-        return { ...cell, screenshotUrl: url };
-      }),
-    }));
+    set((state) => {
+      const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
+      return {
+        markdownCells: state.markdownCells.map((cell) =>
+          cell.id === id ? { ...cell, screenshotUrl: url, imageBlob: file } : cell
+        ),
+        pastMarkdown,
+        futureMarkdown,
+      };
+    });
+    scheduleMarkdownAutoSave();
   },
 
   removeCellScreenshot: (id) => {
-    set((state) => ({
-      markdownCells: state.markdownCells.map((cell) => {
-        if (cell.id !== id) return cell;
-        if (cell.screenshotUrl && cell.screenshotUrl.startsWith('blob:')) {
-          URL.revokeObjectURL(cell.screenshotUrl);
-        }
-        return { ...cell, screenshotUrl: null };
-      }),
-    }));
+    set((state) => {
+      const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
+      return {
+        markdownCells: state.markdownCells.map((cell) =>
+          cell.id === id ? { ...cell, screenshotUrl: null, imageBlob: null } : cell
+        ),
+        pastMarkdown,
+        futureMarkdown,
+      };
+    });
+    scheduleMarkdownAutoSave();
   },
 
   deleteMarkdownCell: (id) => {
     set((state) => {
-      const target = state.markdownCells.find((c) => c.id === id);
-      if (target?.screenshotUrl && target.screenshotUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(target.screenshotUrl);
-      }
+      const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
       return {
         markdownCells: state.markdownCells.filter((c) => c.id !== id),
+        pastMarkdown,
+        futureMarkdown,
       };
     });
+    scheduleMarkdownAutoSave();
   },
 
   moveMarkdownCell: (id, direction) => {
@@ -531,20 +751,41 @@ export const useLabStore = create<LabState>((set, get) => ({
       if (idx === -1) return state;
       const target = direction === 'up' ? idx - 1 : idx + 1;
       if (target < 0 || target >= state.markdownCells.length) return state;
+      const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
       const next = [...state.markdownCells];
       [next[idx], next[target]] = [next[target], next[idx]];
-      return { markdownCells: next };
+      return { markdownCells: next, pastMarkdown, futureMarkdown };
     });
+    scheduleMarkdownAutoSave();
   },
 
   clearMarkdownDoc: () => {
-    const prev = get().markdownCells;
-    prev.forEach((c) => {
-      if (c.screenshotUrl && c.screenshotUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(c.screenshotUrl);
-      }
+    const cur = get();
+    const hasContent = Boolean(cur.rawMarkdown.trim() || cur.markdownCells.length > 0);
+    const savePromise = hasContent
+      ? persistHistoryRecord(
+          'snapshot',
+          `Before Clear Markdown (${cur.markdownDocTitle || 'Untitled'})`,
+          'markdown'
+        )
+      : Promise.resolve();
+
+    savePromise.finally(() => {
+      set((state) => {
+        const { pastMarkdown, futureMarkdown } = hasContent
+          ? recordMarkdownUndo(state, true)
+          : { pastMarkdown: state.pastMarkdown, futureMarkdown: state.futureMarkdown };
+        return {
+          rawMarkdown: '',
+          markdownDocTitle: '',
+          markdownCells: [],
+          pastMarkdown,
+          futureMarkdown,
+        };
+      });
+      persistMarkdownDocToDB().catch(console.error);
+      scheduleMarkdownAutoSave();
     });
-    set({ rawMarkdown: '', markdownDocTitle: '', markdownCells: [] });
   },
   pdfFile: null,
   showPdfViewer: localStorage.getItem('labsheet-show-pdf-viewer') === 'true',
@@ -685,8 +926,19 @@ export const useLabStore = create<LabState>((set, get) => ({
         faculty: p.faculty,
       }));
 
-      // Load history summaries
-      const dbHistory = await db.history.orderBy('updatedAt').reverse().toArray();
+      // Load history summaries & active Markdown doc
+      const [dbHistory, dbMdSetting] = await Promise.all([
+        db.history.orderBy('updatedAt').reverse().toArray(),
+        db.settings.get(ACTIVE_MARKDOWN_SETTING_KEY),
+      ]);
+      const mdDocState = dbMdSetting?.value as DBMarkdownDocState | undefined;
+      const initialMdCells = mdDocState?.cells ? dbCellsToCells(mdDocState.cells) : [];
+      const savedPage = sessionStorage.getItem(ACTIVE_PAGE_SESSION_KEY) as ActivePage | null;
+      const initialActivePage: ActivePage =
+        savedPage === 'markdown' || savedPage === 'workspace' || savedPage === 'home'
+          ? savedPage
+          : 'home';
+
       dbHistory.sort((a, b) => {
         if (a.kind === 'autosave' && b.kind !== 'autosave') return -1;
         if (b.kind === 'autosave' && a.kind !== 'autosave') return 1;
@@ -718,11 +970,18 @@ export const useLabStore = create<LabState>((set, get) => ({
       set({
         metadata: initialMetadata as LabMetadata,
         questions: initialQuestions,
+        rawMarkdown: mdDocState?.rawMarkdown || '',
+        markdownDocTitle: mdDocState?.markdownDocTitle || '',
+        markdownCells: initialMdCells,
+        pastMarkdown: [],
+        futureMarkdown: [],
         customCoursePresets: initialPresets,
         historyEntries: dbHistory.map(toHistorySummary),
         lastSavedAt: autosaveEntry?.updatedAt ?? null,
         localSyncStatus: initialSyncStatus,
         localFolderName: initialFolderName,
+        activePage: initialActivePage,
+        isSetupComplete: initialActivePage === 'workspace',
         isInitialized: true,
       });
     } catch (error) {
@@ -1091,11 +1350,48 @@ export const useLabStore = create<LabState>((set, get) => ({
       if (!entry) return;
 
       const currentState = useLabStore.getState();
-      // Safety backup of current workspace before overwriting (when non-empty and not restoring autosave itself)
+
+      if (entry.docMode === 'markdown') {
+        if (
+          (currentState.rawMarkdown.trim() || currentState.markdownCells.length > 0) &&
+          entry.id !== AUTOSAVE_MARKDOWN_ID
+        ) {
+          await persistHistoryRecord(
+            'snapshot',
+            `Before Restore Markdown (${currentState.markdownDocTitle || 'Untitled'})`,
+            'markdown'
+          );
+        }
+
+        const restoredCells = dbCellsToCells(entry.markdownCells || []);
+        const nextPast =
+          currentState.rawMarkdown.trim() || currentState.markdownCells.length > 0
+            ? [...currentState.pastMarkdown, makeMarkdownSnapshot(currentState)].slice(-MAX_MARKDOWN_UNDO)
+            : currentState.pastMarkdown;
+
+        sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'markdown');
+        set({
+          rawMarkdown: entry.rawMarkdown || '',
+          markdownDocTitle: entry.markdownDocTitle || '',
+          markdownCells: restoredCells,
+          pastMarkdown: nextPast,
+          futureMarkdown: [],
+          activePage: 'markdown',
+          isSetupComplete: false,
+          lastSavedAt: Date.now(),
+        });
+
+        await persistMarkdownDocToDB();
+        await persistHistoryRecord('autosave', undefined, 'markdown');
+        return;
+      }
+
+      // Lab Sheet restore
       if (currentState.questions.length > 0 && entry.id !== AUTOSAVE_ENTRY_ID) {
         await persistHistoryRecord(
           'snapshot',
-          `Before Restore (${buildDefaultLabel(currentState.metadata, 'snapshot')})`
+          `Before Restore (${buildDefaultLabel(currentState.metadata, 'snapshot')})`,
+          'lab'
         );
       }
 
@@ -1143,15 +1439,17 @@ export const useLabStore = create<LabState>((set, get) => ({
         );
       });
 
+      sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'workspace');
       set({
         metadata: restoredMeta,
         questions: restoredQuestions,
         pastQuestions: [],
+        activePage: 'workspace',
         isSetupComplete: true,
         lastSavedAt: Date.now(),
       });
 
-      await persistHistoryRecord('autosave');
+      await persistHistoryRecord('autosave', undefined, 'lab');
     } catch (err) {
       console.error('Failed to restore history entry:', err);
     }
