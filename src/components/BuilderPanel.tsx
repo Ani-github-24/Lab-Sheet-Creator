@@ -2,6 +2,7 @@ import React, { ClipboardEvent, useState, useEffect } from 'react';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
 import { useLabStore, LabQuestion } from '../store';
 import FrontPageEditor from './FrontPageEditor';
+import MarkdownRichText from './MarkdownRichText';
 
 interface ColabInserterProps {
   index: number;
@@ -147,7 +148,7 @@ const QuestionCard: React.FC<QuestionCardProps> = ({ q, index, isLast }) => {
                   <input
                     value={q.prefix}
                     onChange={(e) => editQuestionPrefix(q.id, e.target.value)}
-                    className="font-mono font-bold text-black dark:text-white w-14 bg-transparent border-b border-black/40 dark:border-white/40 focus:border-black dark:focus:border-white focus:outline-none transition-colors text-base"
+                    className="font-mono font-bold text-black dark:text-white w-20 shrink-0 bg-transparent border-b border-black/40 dark:border-white/40 focus:border-black dark:focus:border-white focus:outline-none transition-colors text-sm sm:text-base"
                     placeholder="1."
                   />
                 )}
@@ -160,7 +161,7 @@ const QuestionCard: React.FC<QuestionCardProps> = ({ q, index, isLast }) => {
 
                 <div
                   onClick={() => !isEditing && setIsEditing(true)}
-                  className={`w-full ${!isEditing ? 'hover:bg-black/5 dark:hover:bg-white/5 cursor-text rounded-[12px] p-1 transition-colors' : ''}`}
+                  className={`flex-1 min-w-0 w-full ${!isEditing ? 'hover:bg-black/5 dark:hover:bg-white/5 cursor-text rounded-[12px] p-1 transition-colors' : ''}`}
                 >
                   {isEditing ? (
                     <div className="flex flex-col gap-1.5 w-full">
@@ -196,7 +197,18 @@ const QuestionCard: React.FC<QuestionCardProps> = ({ q, index, isLast }) => {
                         ? 'font-display font-extrabold text-2xl uppercase tracking-tight'
                         : 'font-medium text-sm'
                     }`}>
-                      {q.questionText || <span className="text-black/40 dark:text-white/40 italic">Click to type question...</span>}
+                      {q.questionText ? (
+                        isSubheading ? (
+                          q.questionText
+                        ) : (
+                          <MarkdownRichText
+                            text={q.questionText}
+                            hideScreenshotPlaceholderBox={Boolean(q.screenshotUrl)}
+                          />
+                        )
+                      ) : (
+                        <span className="text-black/40 dark:text-white/40 italic">Click to type question...</span>
+                      )}
                     </div>
                   )}
                 </div>

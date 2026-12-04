@@ -4,6 +4,7 @@ import { useLabStore, LabMetadata } from '../store';
 import LabDocument from './LabDocument';
 import { parseMarkdownToLab, SAMPLE_MARKDOWN } from '../utils/markdownParser';
 import { getPdfFileName } from '../utils/pdfFileName';
+import MarkdownRichText from './MarkdownRichText';
 
 interface MarkdownConverterProps {
   variant?: 'inline' | 'modal';
@@ -211,11 +212,21 @@ int main() {
                   <div className="space-y-1.5">
                     <div className="flex items-start gap-2">
                       {q.prefix && (
-                        <span className="font-mono font-bold text-black dark:text-white shrink-0">
+                        <span className="font-mono font-bold text-black dark:text-white shrink-0 mt-0.5">
                           {q.prefix}
                         </span>
                       )}
-                      <span className="font-medium whitespace-pre-wrap">{q.questionText || <em className="text-black/40 dark:text-white/40">No question text</em>}</span>
+                      <div className="flex-1 min-w-0 font-medium">
+                        {q.questionText ? (
+                          <MarkdownRichText
+                            text={q.questionText}
+                            compact
+                            hideScreenshotPlaceholderBox={Boolean(q.screenshotUrl)}
+                          />
+                        ) : (
+                          <em className="text-black/40 dark:text-white/40">No question text</em>
+                        )}
+                      </div>
                     </div>
                     {q.codeSnippet && (
                       <div className="bg-black p-2.5 rounded-[10px] text-[#d4d4d4] font-mono text-[11px] overflow-x-auto border border-black dark:border-white/20">

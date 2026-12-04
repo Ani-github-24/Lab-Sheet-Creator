@@ -1,4 +1,5 @@
 import { LabQuestion, LabMetadata } from '../store';
+import { stripHtmlBreaks, stripInlineMarkdown } from './markdownFormatter';
 
 export interface MarkdownParseResult {
   metadataUpdates: Partial<LabMetadata>;
@@ -64,9 +65,8 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
   // Check if first line is H1 (# Title) and title not set
   const h1Match = content.match(/^#\s+([^\r\n]+)\r?\n?/);
   if (h1Match && !metadataUpdates.title) {
-    metadataUpdates.title = h1Match[1].trim();
-    // Check if title mentions lab number: "Lab 3: ..."
-    const labNumMatch = metadataUpdates.title.match(/Lab\s*(\d+)/i);
+    metadataUpdates.title = stripInlineMarkdown(h1Match[1].trim(), 'html');
+    const labNumMatch = metadataUpdates.title.match(/(?:Lab|Assignment|Experiment|Sheet)\s*#?(\d+)/i);
     if (labNumMatch && !metadataUpdates.labNumber) {
       metadataUpdates.labNumber = labNumMatch[1];
     }
@@ -80,18 +80,47 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
   let currentQuestion: LabQuestion | null = null;
   let textBuffer: string[] = [];
 
+  const cleanBufferText = (buf: string[]): string => {
+    const joined = buf.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    return joined;
+  };
+
   const finalizeCurrent = () => {
+    const extraText = cleanBufferText(textBuffer);
+    textBuffer = [];
+
     if (currentQuestion) {
-      if (textBuffer.length > 0) {
-        const extraText = textBuffer.join('\n').trim();
-        if (extraText) {
-          if (currentQuestion.questionText) {
-            currentQuestion.questionText += '\n' + extraText;
-          } else {
-            currentQuestion.questionText = extraText;
-          }
+      const hasAttachment = Boolean(currentQuestion.codeSnippet || currentQuestion.screenshotUrl);
+
+      // If currentQuestion already has a code block or image, trailing text (e.g. Observation/Note)
+      // must follow AFTER it as its own block so top-to-bottom order is preserved.
+      if (hasAttachment) {
+        if (
+          currentQuestion.type === 'subheading' ||
+          currentQuestion.questionText.trim() ||
+          currentQuestion.codeSnippet ||
+          currentQuestion.screenshotUrl
+        ) {
+          questions.push(currentQuestion);
         }
-        textBuffer = [];
+        currentQuestion = null;
+
+        if (extraText) {
+          questions.push({
+            id: crypto.randomUUID(),
+            prefix: '',
+            questionText: extraText,
+            screenshotUrl: null,
+            type: 'question',
+          });
+        }
+        return;
+      }
+
+      if (extraText) {
+        currentQuestion.questionText = currentQuestion.questionText
+          ? currentQuestion.questionText + '\n\n' + extraText
+          : extraText;
       }
 
       if (
@@ -103,28 +132,26 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
         questions.push(currentQuestion);
       }
       currentQuestion = null;
-    } else if (textBuffer.length > 0) {
-      const text = textBuffer.join('\n').trim();
-      textBuffer = [];
-      if (text) {
-        questions.push({
-          id: crypto.randomUUID(),
-          prefix: '',
-          questionText: text,
-          screenshotUrl: null,
-          type: 'question',
-        });
-      }
+    } else if (extraText) {
+      questions.push({
+        id: crypto.randomUUID(),
+        prefix: '',
+        questionText: extraText,
+        screenshotUrl: null,
+        type: 'question',
+      });
     }
   };
 
   while (i < lines.length) {
     const rawLine = lines[i];
-    const trimmed = rawLine.trim();
+    const cleanRawLine = stripHtmlBreaks(rawLine);
+    const trimmed = cleanRawLine.trim();
 
-    // Check for code fence (``` or ~~~)
+    // 1. Check for code fence (``` or ~~~), preserving inner indentation relative to fence
     const codeFenceMatch = rawLine.match(/^(\s*)(```|~~~)(.*)$/);
     if (codeFenceMatch) {
+      const fenceIndent = codeFenceMatch[1];
       const fenceMarker = codeFenceMatch[2];
       const codeLines: string[] = [];
       i++;
@@ -133,29 +160,39 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
           i++;
           break;
         }
-        codeLines.push(lines[i]);
+        let codeLine = lines[i];
+        if (fenceIndent.length > 0 && codeLine.startsWith(fenceIndent)) {
+          codeLine = codeLine.slice(fenceIndent.length);
+        }
+        codeLines.push(codeLine);
         i++;
       }
-      const codeSnippet = codeLines.join('\n');
+      const codeSnippet = codeLines.join('\n').trimEnd();
 
-      if (currentQuestion && currentQuestion.type === 'question' && !currentQuestion.codeSnippet) {
-        if (textBuffer.length > 0) {
-          const extra = textBuffer.join('\n').trim();
-          if (extra) {
-            currentQuestion.questionText = currentQuestion.questionText
-              ? currentQuestion.questionText + '\n' + extra
-              : extra;
-          }
-          textBuffer = [];
+      if (
+        currentQuestion &&
+        currentQuestion.type === 'question' &&
+        !currentQuestion.codeSnippet &&
+        !currentQuestion.screenshotUrl
+      ) {
+        const extra = cleanBufferText(textBuffer);
+        textBuffer = [];
+        if (extra) {
+          currentQuestion.questionText = currentQuestion.questionText
+            ? currentQuestion.questionText + '\n\n' + extra
+            : extra;
         }
         currentQuestion.codeSnippet = codeSnippet;
       } else {
+        // Keep preceding label (like "**Sample Output:**") paired with this new code block
+        const pendingIntro = cleanBufferText(textBuffer);
+        textBuffer = [];
         finalizeCurrent();
         currentQuestion = {
           id: crypto.randomUUID(),
           prefix: '',
-          questionText: '',
-          codeSnippet: codeSnippet,
+          questionText: pendingIntro,
+          codeSnippet,
           screenshotUrl: null,
           type: 'question',
         };
@@ -163,20 +200,57 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
       continue;
     }
 
-    // Check for Headings (#, ##, ###)
+    // 2. Skip standalone horizontal rules (---, ***, ___)
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      i++;
+      continue;
+    }
+
+    // 3. Check for Headings (# .. ######)
     const headingMatch = rawLine.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
       const headingText = headingMatch[2].trim();
 
-      // Check if heading is formatted like a question: "## 1. Description" or "### Q2: ..."
-      const numMatch = headingText.match(/^(\d+[\.\)]|[Qq]\d+[\.:]?|(?:Task|Step|Exercise|Experiment|Problem)\s*\d+[\.:]?)\s*(.*)/);
-      if (numMatch && level >= 2) {
+      if (level >= 4) {
+        // Minor heading (e.g. "#### Commands" right under "### Task 1:") stays inside
+        // an active prefixed Task/Step question; otherwise starts a clean H4 card.
+        if (
+          currentQuestion &&
+          currentQuestion.type === 'question' &&
+          currentQuestion.prefix &&
+          !currentQuestion.questionText.includes('\n#### ') &&
+          !currentQuestion.codeSnippet &&
+          !currentQuestion.screenshotUrl
+        ) {
+          textBuffer.push(`#### ${headingText}`);
+        } else {
+          finalizeCurrent();
+          currentQuestion = {
+            id: crypto.randomUUID(),
+            prefix: '',
+            questionText: `#### ${headingText}`,
+            screenshotUrl: null,
+            type: 'question',
+          };
+        }
+        i++;
+        continue;
+      }
+
+      // H2 or H3: check if explicitly formatted as a Step / Task / Q# / H2 numbered question
+      const stepTaskMatch = headingText.match(
+        /^([Qq]\d+[\.:]?|(?:Task|Step|Exercise|Experiment|Problem)\s*\d+[\.:]?)\s*(.*)/
+      );
+      const h2NumMatch = level === 2 ? headingText.match(/^(\d+[\.\)])\s+(.*)/) : null;
+      const qMatch = stepTaskMatch || h2NumMatch;
+
+      if (qMatch) {
         finalizeCurrent();
         currentQuestion = {
           id: crypto.randomUUID(),
-          prefix: numMatch[1],
-          questionText: numMatch[2].trim(),
+          prefix: qMatch[1],
+          questionText: qMatch[2].trim(),
           screenshotUrl: null,
           type: 'question',
         };
@@ -185,7 +259,7 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
         questions.push({
           id: crypto.randomUUID(),
           prefix: '',
-          questionText: headingText,
+          questionText: stripInlineMarkdown(headingText, 'html'),
           screenshotUrl: null,
           type: 'subheading',
         });
@@ -194,18 +268,76 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
       continue;
     }
 
-    // Check for Image tag: ![alt](url)
+    // 4. Check for Blockquote (> ...), with special handling for Screenshot Placeholders
+    if (trimmed.startsWith('>')) {
+      const quoteLines: string[] = [];
+      while (i < lines.length) {
+        const qTrimmed = lines[i].trim();
+        if (!qTrimmed.startsWith('>')) break;
+        const inner = stripHtmlBreaks(qTrimmed.replace(/^>\s?/, '')).trim();
+        if (inner || (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] !== '')) {
+          quoteLines.push(inner);
+        }
+        i++;
+      }
+      while (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] === '') {
+        quoteLines.pop();
+      }
+
+      if (quoteLines.length > 0) {
+        const isScreenshotPlaceholder = /screenshot\s*placeholder/i.test(quoteLines.join('\n'));
+        const formattedQuote = quoteLines.map((l) => (l ? `> ${l}` : '>')).join('\n');
+
+        if (isScreenshotPlaceholder) {
+          finalizeCurrent();
+          questions.push({
+            id: crypto.randomUUID(),
+            prefix: '',
+            questionText: formattedQuote,
+            screenshotUrl: null,
+            type: 'question',
+          });
+        } else {
+          textBuffer.push(formattedQuote);
+        }
+      }
+      continue;
+    }
+
+    // 5. Check for Image tag: ![alt](url)
     const imgMatch = trimmed.match(/^!\[(.*?)\]\((.*?)\)/);
     if (imgMatch) {
       const imgUrl = imgMatch[2].trim();
       if (currentQuestion && currentQuestion.type === 'question' && !currentQuestion.screenshotUrl) {
+        const extra = cleanBufferText(textBuffer);
+        textBuffer = [];
+        if (extra) {
+          if (!currentQuestion.codeSnippet) {
+            currentQuestion.questionText = currentQuestion.questionText
+              ? currentQuestion.questionText + '\n\n' + extra
+              : extra;
+          } else {
+            finalizeCurrent();
+            currentQuestion = {
+              id: crypto.randomUUID(),
+              prefix: '',
+              questionText: extra,
+              screenshotUrl: imgUrl,
+              type: 'question',
+            };
+            i++;
+            continue;
+          }
+        }
         currentQuestion.screenshotUrl = imgUrl;
       } else {
+        const pendingIntro = cleanBufferText(textBuffer);
+        textBuffer = [];
         finalizeCurrent();
         currentQuestion = {
           id: crypto.randomUUID(),
           prefix: '',
-          questionText: '',
+          questionText: pendingIntro,
           screenshotUrl: imgUrl,
           type: 'question',
         };
@@ -214,8 +346,10 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
       continue;
     }
 
-    // Check for Question prefix in body text: "1. Question", "1) Question", "Q1: Question"
-    const questionMatch = rawLine.match(/^(\d+[\.\)]|[Qq]\d+[\.:]?|(?:Task|Step|Exercise|Experiment|Problem)\s*\d+[\.:]?)\s+(.*)/);
+    // 6. Check for top-level Question / numbered item in body text (unindented)
+    const questionMatch = cleanRawLine.match(
+      /^(\d+[\.\)]|[Qq]\d+[\.:]?|(?:Task|Step|Exercise|Experiment|Problem)\s*\d+[\.:]?)\s+(.*)/
+    );
     if (questionMatch) {
       finalizeCurrent();
       currentQuestion = {
@@ -229,21 +363,20 @@ export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
       continue;
     }
 
-    // Normal text lines
+    // 7. Normal text lines (including tables, lists, math blocks, paragraphs)
     if (trimmed.length > 0) {
-      textBuffer.push(rawLine);
+      // If inside a numbered/prefixed question, normalize 2-4 space prose continuation indent
+      // while keeping nested list item indentation intact
+      const isNestedListItem = /^\s+[*\-+]\s+/.test(cleanRawLine) || /^\s+\d+[\.\)]\s+/.test(cleanRawLine);
+      if (currentQuestion && !isNestedListItem && /^\s{1,4}\S/.test(cleanRawLine)) {
+        textBuffer.push(trimmed);
+      } else {
+        textBuffer.push(cleanRawLine.trimEnd());
+      }
     } else {
-      // Empty line breaks text paragraphs
-      if (currentQuestion && textBuffer.length > 0) {
-        const extra = textBuffer.join('\n').trim();
-        if (extra) {
-          currentQuestion.questionText = currentQuestion.questionText
-            ? currentQuestion.questionText + '\n\n' + extra
-            : extra;
-        }
-        textBuffer = [];
-      } else if (!currentQuestion && textBuffer.length > 0) {
-        finalizeCurrent();
+      // Preserve single blank line separator inside textBuffer (don't flush prematurely before code fences)
+      if (textBuffer.length > 0 && textBuffer[textBuffer.length - 1] !== '') {
+        textBuffer.push('');
       }
     }
 
