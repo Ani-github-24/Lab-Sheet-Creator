@@ -14,6 +14,7 @@
     "@hello-pangea/dnd": "^18.0.1",
     "@react-pdf/renderer": "^4.5.1",
     "dexie": "^4.4.3",
+    "pdf-lib": "^1.17.1",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-pdf": "^10.4.1",

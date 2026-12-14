@@ -5,6 +5,7 @@ import PdfViewerPanel from './components/PdfViewerPanel';
 import LabDocument from './components/LabDocument';
 import FrontPageEditor from './components/FrontPageEditor';
 import MarkdownDocumentPage from './components/MarkdownDocumentPage';
+import MergePdfPage from './components/MergePdfPage';
 import HistoryModal from './components/HistoryModal';
 import { useLabStore } from './store';
 import { getPdfFileName } from './utils/pdfFileName';
@@ -86,6 +87,7 @@ function App() {
   const completeSetup = useLabStore((state) => state.completeSetup);
   const goHome = useLabStore((state) => state.goHome);
   const openMarkdownPage = useLabStore((state) => state.openMarkdownPage);
+  const openMergePage = useLabStore((state) => state.openMergePage);
   const undo = useLabStore((state) => state.undo);
   const toggleFrontPage = useLabStore((state) => state.toggleFrontPage);
   const showPdfViewer = useLabStore((state) => state.showPdfViewer);
@@ -211,8 +213,8 @@ function App() {
       <MarqueeStrip />
 
       {activePage === 'home' ? (
-        /* Home Page (Setup Screen) - Single screen, NO SCROLL! */
-        <div className="flex-1 overflow-hidden flex flex-col">
+        /* Home Page (Setup Screen) */
+        <div className="flex-1 overflow-y-auto flex flex-col">
           {/* Top Navigation Menu Bar with App Name */}
           <header className="px-6 py-3 flex items-center justify-between border-b border-black dark:border-white/20 bg-white dark:bg-[#1e293b] shrink-0 z-20">
             {/* Clickable App Name -> Home */}
@@ -295,7 +297,7 @@ function App() {
           </header>
 
           {/* Main Viewport Content - Fits on single screen with NO SCROLL */}
-          <main className="flex-1 flex flex-col justify-center items-center p-4 sm:p-6 max-w-4xl w-full mx-auto">
+          <main className="flex-1 flex flex-col justify-center items-center p-4 sm:p-6 max-w-5xl w-full mx-auto">
           {/* Main Card Surface */}
           <div className="w-full bg-white dark:bg-[#1e293b] rounded-[28px] border border-black dark:border-white/20 p-6 sm:p-8 flex flex-col justify-between">
             {/* Section Heading */}
@@ -311,8 +313,8 @@ function App() {
               </p>
             </div>
 
-            {/* 3 Mode Selection Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 mb-5">
+            {/* 4 Mode Selection Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 mb-5">
               {/* Option 1: Blank Lab Sheet (DEFAULT) */}
               <button
                 type="button"
@@ -396,6 +398,26 @@ function App() {
                   </span>
                 )}
               </button>
+
+              {/* Option 4: Merge Colab PDF with Front Page */}
+              <button
+                type="button"
+                onClick={openMergePage}
+                className="p-4 rounded-[22px] border border-black dark:border-white/30 text-left transition-all relative flex flex-col justify-between cursor-pointer bg-white dark:bg-[#0f172a] hover:bg-[#d6f7e7] dark:hover:bg-[#1e293b] text-black dark:text-white"
+              >
+                <div>
+                  <div className="w-8 h-8 rounded-full bg-[#55db9c] text-black border border-black flex items-center justify-center font-bold text-xs mb-2.5">
+                    📎
+                  </div>
+                  <h4 className="font-bold text-sm tracking-tight">Merge Colab PDF</h4>
+                  <p className="text-[11px] opacity-75 mt-1 leading-relaxed font-medium">
+                    Upload a printed Colab PDF, attach the university front page, and draw borders on all pages.
+                  </p>
+                </div>
+                <span className="mt-2.5 inline-flex items-center text-[11px] font-bold uppercase tracking-[0.032em]">
+                  Open Merger →
+                </span>
+              </button>
             </div>
 
             {/* Action CTA Button based on selected mode */}
@@ -452,6 +474,13 @@ function App() {
       ) : activePage === 'markdown' ? (
         /* Full-Screen Markdown to Document Page */
         <MarkdownDocumentPage
+          onOpenCoverModal={() => setShowCoverModal(true)}
+          onOpenHistoryModal={() => setShowHistoryModal(true)}
+          darkModeToggle={<DarkModeToggle />}
+        />
+      ) : activePage === 'merge' ? (
+        /* Full-Screen Colab PDF + Front Page Merger */
+        <MergePdfPage
           onOpenCoverModal={() => setShowCoverModal(true)}
           onOpenHistoryModal={() => setShowHistoryModal(true)}
           darkModeToggle={<DarkModeToggle />}
@@ -550,6 +579,16 @@ function App() {
                   >
                     <span>📝</span>
                     <span>Markdown (.md)</span>
+                  </button>
+
+                  {/* Merge Colab PDF button */}
+                  <button
+                    onClick={openMergePage}
+                    className="px-3.5 py-1.5 rounded-full text-xs font-bold tracking-[0.032em] uppercase border border-black dark:border-white/30 bg-white dark:bg-[#334155] text-black dark:text-white hover:bg-[#55db9c] hover:text-black dark:hover:bg-[#55db9c] dark:hover:text-black transition-all cursor-pointer flex items-center gap-1.5"
+                    title="Merge a printed Colab PDF with the Front Page and draw borders on all pages"
+                  >
+                    <span>📎</span>
+                    <span>Merge Colab PDF</span>
                   </button>
 
                   {/* History & Snapshots button */}

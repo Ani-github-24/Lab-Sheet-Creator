@@ -60,7 +60,7 @@ export interface MarkdownUndoSnapshot {
   markdownCells: MarkdownDocCell[];
 }
 
-export type ActivePage = 'home' | 'markdown' | 'workspace';
+export type ActivePage = 'home' | 'markdown' | 'workspace' | 'merge';
 
 export interface CoursePreset {
   id: string;
@@ -109,6 +109,7 @@ export interface LabState {
   completeSetup: () => void;
   goHome: () => void;
   openMarkdownPage: () => void;
+  openMergePage: () => void;
   rawMarkdown: string;
   markdownDocTitle: string;
   markdownCells: MarkdownDocCell[];
@@ -135,6 +136,8 @@ export interface LabState {
   updateCodeSnippet: (id: string, code: string) => void;
   pdfFile: File | null;
   setPdfFile: (file: File | null) => void;
+  colabPdfFile: File | null;
+  setColabPdfFile: (file: File | null) => void;
   resetWorkspace: () => void;
   updateLogo: (file: Blob) => void;
   resetLogo: () => void;
@@ -596,6 +599,10 @@ export const useLabStore = create<LabState>((set, get) => ({
     sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'markdown');
     set({ isSetupComplete: false, activePage: 'markdown' });
   },
+  openMergePage: () => {
+    sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'merge');
+    set({ isSetupComplete: false, activePage: 'merge' });
+  },
   rawMarkdown: '',
   markdownDocTitle: '',
   markdownCells: [],
@@ -798,6 +805,7 @@ export const useLabStore = create<LabState>((set, get) => ({
     });
   },
   pdfFile: null,
+  colabPdfFile: null,
   showPdfViewer: localStorage.getItem('labsheet-show-pdf-viewer') === 'true',
 
   setShowPdfViewer: (show: boolean) => {
@@ -855,6 +863,7 @@ export const useLabStore = create<LabState>((set, get) => ({
   },
 
   setPdfFile: (file) => set({ pdfFile: file }),
+  setColabPdfFile: (file) => set({ colabPdfFile: file }),
 
   resetWorkspace: () => {
     const currentQuestions = get().questions;
@@ -945,7 +954,7 @@ export const useLabStore = create<LabState>((set, get) => ({
       const initialMdCells = mdDocState?.cells ? dbCellsToCells(mdDocState.cells) : [];
       const savedPage = sessionStorage.getItem(ACTIVE_PAGE_SESSION_KEY) as ActivePage | null;
       const initialActivePage: ActivePage =
-        savedPage === 'markdown' || savedPage === 'workspace' || savedPage === 'home'
+        savedPage === 'markdown' || savedPage === 'workspace' || savedPage === 'home' || savedPage === 'merge'
           ? savedPage
           : 'home';
 
