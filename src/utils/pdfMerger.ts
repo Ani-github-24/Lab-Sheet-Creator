@@ -10,9 +10,14 @@ export const FIT_CONTENT_PADDING = 24;
 
 export type MergeLayoutMode = 'fit-a4' | 'original-overlay';
 
+export type MergePageSlot =
+  | { id: string; kind: 'colab'; colabPageIndex: number }
+  | { id: string; kind: 'blank' };
+
 export interface MergePdfOptions {
   metadata: LabMetadata;
-  colabPdfBytes: ArrayBuffer | Uint8Array;
+  colabPdfBytes?: ArrayBuffer | Uint8Array | null;
+  pageSequence?: MergePageSlot[];
   includeFrontPage: boolean;
   layoutMode: MergeLayoutMode;
   drawBorderOnAllPages?: boolean;
@@ -23,6 +28,7 @@ export interface MergePdfResult {
   totalPages: number;
   frontPageCount: number;
   colabPageCount: number;
+  blankPageCount: number;
 }
 
 /**
@@ -76,6 +82,7 @@ export async function generateFrontPagePdfBytes(metadata: LabMetadata): Promise<
 export async function mergeFrontPageWithPdf({
   metadata,
   colabPdfBytes,
+  pageSequence,
   includeFrontPage,
   layoutMode,
   drawBorderOnAllPages = true,
@@ -93,93 +100,119 @@ export async function mergeFrontPageWithPdf({
     }
   }
 
-  const colabDoc = await PDFDocument.load(colabPdfBytes, {
-    ignoreEncryption: false,
-  });
-  const colabIndices = colabDoc.getPageIndices();
-  const colabPageCount = colabIndices.length;
+  const colabDoc = colabPdfBytes
+    ? await PDFDocument.load(colabPdfBytes, {
+        ignoreEncryption: false,
+      })
+    : null;
+  const colabSrcPages = colabDoc ? colabDoc.getPages() : [];
 
-  if (layoutMode === 'original-overlay') {
-    const copiedColabPages = await mergedDoc.copyPages(colabDoc, colabIndices);
-    for (const page of copiedColabPages) {
-      mergedDoc.addPage(page);
+  const resolvedSlots: MergePageSlot[] =
+    pageSequence ??
+    colabSrcPages.map((_, idx) => ({
+      id: `colab-${idx}`,
+      kind: 'colab',
+      colabPageIndex: idx,
+    }));
+
+  let colabPageCount = 0;
+  let blankPageCount = 0;
+
+  for (const slot of resolvedSlots) {
+    if (slot.kind === 'blank') {
+      const blankPage = mergedDoc.addPage(PageSizes.A4);
       if (drawBorderOnAllPages) {
-        drawPageBorder(page);
+        drawPageBorder(blankPage);
+      }
+      blankPageCount += 1;
+      continue;
+    }
+
+    if (!colabDoc || slot.colabPageIndex < 0 || slot.colabPageIndex >= colabSrcPages.length) {
+      continue;
+    }
+
+    colabPageCount += 1;
+
+    if (layoutMode === 'original-overlay') {
+      const [copiedPage] = await mergedDoc.copyPages(colabDoc, [slot.colabPageIndex]);
+      mergedDoc.addPage(copiedPage);
+      if (drawBorderOnAllPages) {
+        drawPageBorder(copiedPage);
+      }
+      continue;
+    }
+
+    const srcPage = colabSrcPages[slot.colabPageIndex];
+    const cropBox = srcPage.getCropBox();
+    const rawAngle = ((srcPage.getRotation().angle % 360) + 360) % 360;
+    const isRotated90Or270 = rawAngle === 90 || rawAngle === 270;
+
+    const srcWidth = cropBox.width;
+    const srcHeight = cropBox.height;
+    const visualWidth = isRotated90Or270 ? srcHeight : srcWidth;
+    const visualHeight = isRotated90Or270 ? srcWidth : srcHeight;
+
+    const isLandscape = visualWidth > visualHeight;
+    const [targetWidth, targetHeight] = isLandscape
+      ? [PageSizes.A4[1], PageSizes.A4[0]]
+      : PageSizes.A4;
+
+    const targetPage = mergedDoc.addPage([targetWidth, targetHeight]);
+
+    const hasContents = Boolean(srcPage.node.Contents());
+    if (hasContents && srcWidth > 0 && srcHeight > 0) {
+      try {
+        const embeddedPage = await mergedDoc.embedPage(srcPage, {
+          left: cropBox.x,
+          bottom: cropBox.y,
+          right: cropBox.x + srcWidth,
+          top: cropBox.y + srcHeight,
+        });
+
+        const padding = drawBorderOnAllPages ? FIT_CONTENT_PADDING : 12;
+        const availW = Math.max(10, targetWidth - padding * 2);
+        const availH = Math.max(10, targetHeight - padding * 2);
+        const scale = Math.min(availW / visualWidth, availH / visualHeight);
+
+        const scaledVisualW = visualWidth * scale;
+        const scaledVisualH = visualHeight * scale;
+        const offsetX = (targetWidth - scaledVisualW) / 2;
+        const offsetY = (targetHeight - scaledVisualH) / 2;
+
+        let drawX = offsetX;
+        let drawY = offsetY;
+        let drawRotate = 0;
+
+        if (rawAngle === 90) {
+          drawX = offsetX;
+          drawY = offsetY + scaledVisualH;
+          drawRotate = -90;
+        } else if (rawAngle === 180) {
+          drawX = offsetX + scaledVisualW;
+          drawY = offsetY + scaledVisualH;
+          drawRotate = 180;
+        } else if (rawAngle === 270) {
+          drawX = offsetX + scaledVisualW;
+          drawY = offsetY;
+          drawRotate = 90;
+        }
+
+        targetPage.drawPage(embeddedPage, {
+          x: drawX,
+          y: drawY,
+          width: srcWidth * scale,
+          height: srcHeight * scale,
+          rotate: degrees(drawRotate),
+        });
+      } catch (err) {
+        // Fallback if page has empty/unembeddable stream: leave blank page so border still renders
+        console.warn('Could not embed PDF page content stream; rendering bordered blank page:', err);
       }
     }
-  } else {
-    const srcPages = colabDoc.getPages();
-    for (const srcPage of srcPages) {
-      const cropBox = srcPage.getCropBox();
-      const rawAngle = ((srcPage.getRotation().angle % 360) + 360) % 360;
-      const isRotated90Or270 = rawAngle === 90 || rawAngle === 270;
 
-      const srcWidth = cropBox.width;
-      const srcHeight = cropBox.height;
-      const visualWidth = isRotated90Or270 ? srcHeight : srcWidth;
-      const visualHeight = isRotated90Or270 ? srcWidth : srcHeight;
-
-      const isLandscape = visualWidth > visualHeight;
-      const [targetWidth, targetHeight] = isLandscape
-        ? [PageSizes.A4[1], PageSizes.A4[0]]
-        : PageSizes.A4;
-
-      const targetPage = mergedDoc.addPage([targetWidth, targetHeight]);
-
-      const hasContents = Boolean(srcPage.node.Contents());
-      if (hasContents && srcWidth > 0 && srcHeight > 0) {
-        try {
-          const embeddedPage = await mergedDoc.embedPage(srcPage, {
-            left: cropBox.x,
-            bottom: cropBox.y,
-            right: cropBox.x + srcWidth,
-            top: cropBox.y + srcHeight,
-          });
-
-          const padding = drawBorderOnAllPages ? FIT_CONTENT_PADDING : 12;
-          const availW = Math.max(10, targetWidth - padding * 2);
-          const availH = Math.max(10, targetHeight - padding * 2);
-          const scale = Math.min(availW / visualWidth, availH / visualHeight);
-
-          const scaledVisualW = visualWidth * scale;
-          const scaledVisualH = visualHeight * scale;
-          const offsetX = (targetWidth - scaledVisualW) / 2;
-          const offsetY = (targetHeight - scaledVisualH) / 2;
-
-          let drawX = offsetX;
-          let drawY = offsetY;
-          let drawRotate = 0;
-
-          if (rawAngle === 90) {
-            drawX = offsetX;
-            drawY = offsetY + scaledVisualH;
-            drawRotate = -90;
-          } else if (rawAngle === 180) {
-            drawX = offsetX + scaledVisualW;
-            drawY = offsetY + scaledVisualH;
-            drawRotate = 180;
-          } else if (rawAngle === 270) {
-            drawX = offsetX + scaledVisualW;
-            drawY = offsetY;
-            drawRotate = 90;
-          }
-
-          targetPage.drawPage(embeddedPage, {
-            x: drawX,
-            y: drawY,
-            width: srcWidth * scale,
-            height: srcHeight * scale,
-            rotate: degrees(drawRotate),
-          });
-        } catch (err) {
-          // Fallback if page has empty/unembeddable stream: leave blank page so border still renders
-          console.warn('Could not embed PDF page content stream; rendering bordered blank page:', err);
-        }
-      }
-
-      if (drawBorderOnAllPages) {
-        drawPageBorder(targetPage);
-      }
+    if (drawBorderOnAllPages) {
+      drawPageBorder(targetPage);
     }
   }
 
@@ -189,5 +222,6 @@ export async function mergeFrontPageWithPdf({
     totalPages: mergedDoc.getPageCount(),
     frontPageCount,
     colabPageCount,
+    blankPageCount,
   };
 }

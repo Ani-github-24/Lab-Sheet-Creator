@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { PDFDocument } from 'pdf-lib';
 import { Document, Page, pdfjs } from 'react-pdf';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
 import { useLabStore } from '../store';
 import { getPdfFileName } from '../utils/pdfFileName';
-import { MergeLayoutMode, mergeFrontPageWithPdf } from '../utils/pdfMerger';
+import { MergeLayoutMode, MergePageSlot, mergeFrontPageWithPdf } from '../utils/pdfMerger';
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
@@ -23,6 +24,26 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+interface PageInserterProps {
+  onInsert: () => void;
+  label?: string;
+}
+
+const PageInserter: React.FC<PageInserterProps> = ({ onInsert, label = 'Add Blank Page' }) => (
+  <div className="relative h-8 my-0.5 flex items-center justify-center group/inserter z-20 w-full max-w-[720px]">
+    <div className="absolute inset-x-4 h-[1px] bg-black dark:bg-white/40 opacity-25 group-hover/inserter:opacity-100 transition-opacity duration-150 pointer-events-none" />
+    <button
+      type="button"
+      onClick={onInsert}
+      className="relative z-10 opacity-85 group-hover/inserter:opacity-100 transform scale-95 group-hover/inserter:scale-100 transition-all duration-150 px-3.5 py-1 rounded-full border border-black dark:border-white/30 bg-[#ffd731] hover:bg-[#f0c818] text-black text-[11px] font-bold uppercase tracking-[0.032em] cursor-pointer flex items-center gap-1 active:scale-95"
+      title="Insert a bordered blank A4 page here"
+    >
+      <span>＋</span>
+      <span>{label}</span>
+    </button>
+  </div>
+);
+
 export const MergePdfPage: React.FC<MergePdfPageProps> = ({
   onOpenCoverModal,
   onOpenHistoryModal,
@@ -40,6 +61,7 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
   const [layoutMode, setLayoutMode] = useState<MergeLayoutMode>('fit-a4');
   const [drawBorderOnAllPages, setDrawBorderOnAllPages] = useState<boolean>(true);
   const [colabBytes, setColabBytes] = useState<Uint8Array | null>(null);
+  const [bodyPages, setBodyPages] = useState<MergePageSlot[]>([]);
 
   const [isMerging, setIsMerging] = useState<boolean>(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
@@ -48,6 +70,7 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
     totalPages: number;
     frontPageCount: number;
     colabPageCount: number;
+    blankPageCount: number;
   } | null>(null);
   const [previewNumPages, setPreviewNumPages] = useState<number>(0);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -78,28 +101,40 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
     let cancelled = false;
     if (!colabPdfFile) {
       setColabBytes(null);
-      setMergedStats(null);
+      setBodyPages((prev) => prev.filter((slot) => slot.kind === 'blank'));
       setMergeError(null);
-      setPreviewNumPages(0);
-      setMergedUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return null;
-      });
       return;
     }
 
     colabPdfFile
       .arrayBuffer()
-      .then((buf) => {
-        if (!cancelled) {
-          setColabBytes(new Uint8Array(buf));
-          setMergeError(null);
-        }
+      .then(async (buf) => {
+        if (cancelled) return;
+        const bytes = new Uint8Array(buf);
+        const doc = await PDFDocument.load(bytes, { ignoreEncryption: false });
+        if (cancelled) return;
+
+        const colabSlots: MergePageSlot[] = doc.getPageIndices().map((idx) => ({
+          id: crypto.randomUUID(),
+          kind: 'colab',
+          colabPageIndex: idx,
+        }));
+
+        setColabBytes(bytes);
+        setBodyPages((prev) => {
+          const existingBlanks = prev.filter((slot) => slot.kind === 'blank');
+          return [...colabSlots, ...existingBlanks];
+        });
+        setMergeError(null);
       })
       .catch((err) => {
         if (!cancelled) {
           console.error('Failed to read PDF file:', err);
-          setMergeError('Could not read the selected PDF file.');
+          const msg =
+            err instanceof Error && /encrypt/i.test(err.message)
+              ? 'This PDF is encrypted/password-protected and cannot be merged directly.'
+              : 'Could not read the selected PDF file.';
+          setMergeError(msg);
         }
       });
 
@@ -108,9 +143,19 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
     };
   }, [colabPdfFile]);
 
-  // Regenerate merged PDF whenever inputs or metadata change
+  const hasAnyContent = Boolean(colabBytes) || bodyPages.length > 0;
+
+  // Regenerate merged PDF whenever inputs, blank pages, or metadata change
   useEffect(() => {
-    if (!colabBytes) return;
+    if (!hasAnyContent) {
+      setMergedStats(null);
+      setPreviewNumPages(0);
+      setMergedUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      return;
+    }
 
     let cancelled = false;
     setIsMerging(true);
@@ -121,6 +166,7 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
         const result = await mergeFrontPageWithPdf({
           metadata,
           colabPdfBytes: colabBytes,
+          pageSequence: bodyPages,
           includeFrontPage: metadata.includeFrontPage,
           layoutMode,
           drawBorderOnAllPages,
@@ -141,6 +187,7 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
           totalPages: result.totalPages,
           frontPageCount: result.frontPageCount,
           colabPageCount: result.colabPageCount,
+          blankPageCount: result.blankPageCount,
         });
       } catch (err) {
         if (cancelled) return;
@@ -159,7 +206,7 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [colabBytes, metadata, layoutMode, drawBorderOnAllPages]);
+  }, [hasAnyContent, colabBytes, bodyPages, metadata, layoutMode, drawBorderOnAllPages]);
 
   // Revoke object URL on unmount
   useEffect(() => {
@@ -185,6 +232,44 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
     setDownloadSuccess(false);
     setColabPdfFile(file);
   };
+
+  const insertBlankPage = (atIndex: number) => {
+    setDownloadSuccess(false);
+    setBodyPages((prev) => {
+      const next = [...prev];
+      const clamped = Math.max(0, Math.min(atIndex, next.length));
+      next.splice(clamped, 0, { id: crypto.randomUUID(), kind: 'blank' });
+      return next;
+    });
+  };
+
+  const removeBlankPage = (id: string) => {
+    setDownloadSuccess(false);
+    setBodyPages((prev) => prev.filter((slot) => slot.id !== id));
+  };
+
+  const moveBlankPage = (id: string, direction: 'up' | 'down') => {
+    setDownloadSuccess(false);
+    setBodyPages((prev) => {
+      const idx = prev.findIndex((s) => s.id === id);
+      if (idx === -1) return prev;
+      const target = direction === 'up' ? idx - 1 : idx + 1;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return next;
+    });
+  };
+
+  const clearBlankPages = () => {
+    setDownloadSuccess(false);
+    setBodyPages((prev) => prev.filter((slot) => slot.kind !== 'blank'));
+  };
+
+  const blankPageCount = useMemo(
+    () => bodyPages.filter((slot) => slot.kind === 'blank').length,
+    [bodyPages]
+  );
 
   const handleDownloadMerged = () => {
     if (!mergedUrl) return;
@@ -220,7 +305,9 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
               </div>
               <p className="text-[11px] font-bold text-black/60 dark:text-white/60 uppercase tracking-[0.032em] mt-0.5">
                 {mergedStats
-                  ? `${mergedStats.frontPageCount} Front + ${mergedStats.colabPageCount} Colab = ${mergedStats.totalPages} Pages • Click title to go Home`
+                  ? `${mergedStats.frontPageCount} Front + ${mergedStats.colabPageCount} Colab${
+                      mergedStats.blankPageCount > 0 ? ` + ${mergedStats.blankPageCount} Blank` : ''
+                    } = ${mergedStats.totalPages} Pages • Click title to go Home`
                   : 'Merge Printed Colab PDF with University Front Page • Click title to go Home'}
               </p>
             </div>
@@ -510,6 +597,36 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
                   className="w-4 h-4 accent-black cursor-pointer shrink-0"
                 />
               </label>
+
+              {/* Blank Page Quick Controls */}
+              <div className="p-3 rounded-[16px] border border-black dark:border-white/25 bg-[#f8fafc] dark:bg-[#0f172a] flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="block text-xs font-bold uppercase tracking-[0.032em] text-black dark:text-white">
+                    Blank Bordered Pages ({blankPageCount})
+                  </span>
+                  <span className="block text-[11px] text-black/65 dark:text-white/65">
+                    Insert between page cards on the right or add one at the end.
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {blankPageCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearBlankPages}
+                      className="px-3 py-1.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#fb4903] hover:text-white text-black dark:text-white text-[10px] font-bold uppercase cursor-pointer transition-colors"
+                    >
+                      Clear Blanks
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => insertBlankPage(bodyPages.length)}
+                    className="px-3.5 py-1.5 rounded-full border border-black dark:border-white/30 bg-[#ffd731] hover:bg-[#f0c818] text-black text-[11px] font-bold uppercase tracking-[0.032em] cursor-pointer transition-colors"
+                  >
+                    ＋ Add Blank Page
+                  </button>
+                </div>
+              </div>
             </div>
 
             {/* Step 3: Output Summary & Download */}
@@ -558,14 +675,14 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
           </div>
         </section>
 
-        {/* Right Live Preview Pane */}
+        {/* Right Live Preview Pane (Card Layout matching Blank Sheet mode) */}
         <section
           ref={previewContainerRef}
-          className="w-full lg:w-[58%] flex-1 overflow-y-auto p-4 sm:p-6 bg-[#dceeff] dark:bg-[#0f172a]/80"
+          className="w-full lg:w-[58%] flex-1 overflow-y-auto p-4 sm:p-6 bg-[#dceeff] dark:bg-[#0f172a]/80 relative"
         >
-          {!colabPdfFile ? (
-            <div className="h-full flex items-center justify-center">
-              <div className="bg-white dark:bg-[#1e293b] rounded-[28px] border border-black dark:border-white/20 p-10 text-center max-w-md space-y-3">
+          {!hasAnyContent ? (
+            <div className="h-full flex items-center justify-center pb-16">
+              <div className="bg-white dark:bg-[#1e293b] rounded-[28px] border border-black dark:border-white/20 p-10 text-center max-w-md space-y-4">
                 <div className="w-14 h-14 rounded-full bg-[#e9ccff] border border-black mx-auto flex items-center justify-center text-2xl">
                   📎
                 </div>
@@ -573,8 +690,17 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
                   LIVE MERGE PREVIEW
                 </h3>
                 <p className="text-xs text-black/70 dark:text-white/70 leading-relaxed">
-                  Upload your printed Google Colab PDF on the left to preview Page 1 (Front Page) + your Colab pages, all framed with the matching lab border.
+                  Upload your printed Google Colab PDF on the left, or insert a bordered blank A4 page below to preview Page 1 (Front Page) + your pages.
                 </p>
+                <div className="pt-1 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => insertBlankPage(0)}
+                    className="px-5 py-2.5 rounded-full border border-black dark:border-white/30 bg-[#ffd731] hover:bg-[#f0c818] text-black text-xs font-bold uppercase tracking-[0.032em] cursor-pointer transition-all active:scale-95"
+                  >
+                    ＋ Add Blank Page
+                  </button>
+                </div>
               </div>
             </div>
           ) : isMerging && !mergedUrl ? (
@@ -584,8 +710,8 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
               </div>
             </div>
           ) : mergedUrl ? (
-            <div className="flex flex-col items-center space-y-5 pb-12">
-              <div className="w-full max-w-[720px] flex items-center justify-between px-2 text-xs font-bold uppercase tracking-[0.032em] text-black/75 dark:text-white/75">
+            <div className="flex flex-col items-center pb-24">
+              <div className="w-full max-w-[720px] flex items-center justify-between px-2 mb-3 text-xs font-bold uppercase tracking-[0.032em] text-black/75 dark:text-white/75">
                 <span>
                   Preview ({previewNumPages || mergedStats?.totalPages || 0} Pages)
                 </span>
@@ -600,27 +726,142 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
                     RENDERING PAGES...
                   </div>
                 }
-                className="flex flex-col items-center gap-5"
+                className="flex flex-col items-center w-full"
               >
-                {Array.from(new Array(previewNumPages), (_, index) => (
-                  <div key={`merged_page_${index + 1}`} className="flex flex-col items-center gap-1.5">
-                    <div className="rounded-[12px] border border-black dark:border-white/25 overflow-hidden bg-white shadow-sm">
-                      <Page
-                        pageNumber={index + 1}
-                        renderTextLayer={false}
-                        renderAnnotationLayer={false}
-                        width={previewWidth}
-                      />
+                {/* Front Page Card */}
+                {metadata.includeFrontPage && previewNumPages >= 1 && (
+                  <div className="w-full max-w-[720px] rounded-[24px] p-4 sm:p-5 border border-black dark:border-white/20 bg-white dark:bg-[#1e293b] flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2.5 py-0.5 rounded-full border border-black bg-[#55db9c] text-black text-[10px] font-bold uppercase tracking-[0.032em]">
+                          Page 1
+                        </span>
+                        <span className="text-xs font-bold uppercase tracking-[0.032em] text-black dark:text-white">
+                          University Front Page
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onOpenCoverModal}
+                        className="px-3 py-1 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:text-black text-black dark:text-white text-[10px] font-bold uppercase cursor-pointer"
+                      >
+                        Edit Cover
+                      </button>
                     </div>
-                    <span className="text-[11px] font-bold uppercase tracking-[0.032em] text-black/65 dark:text-white/65">
-                      Page {index + 1}
-                      {metadata.includeFrontPage && index === 0 ? ' • University Front Page' : ' • Colab Page'}
-                    </span>
+                    <div className="flex justify-center">
+                      <div className="rounded-[12px] border border-black/30 dark:border-white/20 overflow-hidden bg-white">
+                        <Page
+                          pageNumber={1}
+                          renderTextLayer={false}
+                          renderAnnotationLayer={false}
+                          width={Math.max(240, previewWidth - 40)}
+                        />
+                      </div>
+                    </div>
                   </div>
-                ))}
+                )}
+
+                {/* Inserter before first body page */}
+                <PageInserter onInsert={() => insertBlankPage(0)} />
+
+                {/* Body Page Cards (Colab Pages + Inserted Blank Pages) */}
+                {bodyPages.map((slot, slotIdx) => {
+                  const pageNumber = (metadata.includeFrontPage ? 1 : 0) + slotIdx + 1;
+                  const isBlank = slot.kind === 'blank';
+
+                  return (
+                    <React.Fragment key={slot.id}>
+                      <div
+                        className={`w-full max-w-[720px] rounded-[24px] p-4 sm:p-5 border border-black dark:border-white/20 flex flex-col gap-3 transition-all ${
+                          isBlank
+                            ? 'bg-[#fff9d9] dark:bg-[#332d14]'
+                            : 'bg-white dark:bg-[#1e293b]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2.5 py-0.5 rounded-full border border-black text-black text-[10px] font-bold uppercase tracking-[0.032em] ${
+                                isBlank ? 'bg-[#ffd731]' : 'bg-[#dceeff]'
+                              }`}
+                            >
+                              Page {pageNumber}
+                            </span>
+                            <span className="text-xs font-bold uppercase tracking-[0.032em] text-black dark:text-white">
+                              {isBlank
+                                ? 'Blank Page (Bordered A4)'
+                                : `Colab Page ${slot.colabPageIndex + 1}`}
+                            </span>
+                          </div>
+
+                          {isBlank && (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={slotIdx === 0}
+                                onClick={() => moveBlankPage(slot.id, 'up')}
+                                className="px-2.5 py-1 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] text-black dark:text-white text-[10px] font-bold disabled:opacity-35 cursor-pointer"
+                                title="Move blank page up"
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                disabled={slotIdx === bodyPages.length - 1}
+                                onClick={() => moveBlankPage(slot.id, 'down')}
+                                className="px-2.5 py-1 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] text-black dark:text-white text-[10px] font-bold disabled:opacity-35 cursor-pointer"
+                                title="Move blank page down"
+                              >
+                                ↓
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => removeBlankPage(slot.id)}
+                                className="px-3 py-1 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] text-black dark:text-white hover:bg-[#fb4903] hover:text-white text-[10px] font-bold uppercase cursor-pointer transition-colors"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {pageNumber <= previewNumPages && (
+                          <div className="flex justify-center">
+                            <div className="rounded-[12px] border border-black/30 dark:border-white/20 overflow-hidden bg-white">
+                              <Page
+                                pageNumber={pageNumber}
+                                renderTextLayer={false}
+                                renderAnnotationLayer={false}
+                                width={Math.max(240, previewWidth - 40)}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <PageInserter onInsert={() => insertBlankPage(slotIdx + 1)} />
+                    </React.Fragment>
+                  );
+                })}
               </Document>
             </div>
           ) : null}
+
+          {/* Sticky Bottom Pill Bar (matching Blank Sheet card layout) */}
+          {hasAnyContent && (
+            <div className="sticky bottom-3 left-0 right-0 flex justify-center pointer-events-none z-30 mt-2">
+              <div className="pointer-events-auto bg-white/95 dark:bg-[#1e293b]/95 backdrop-blur-md border border-black dark:border-white/20 rounded-full p-2 flex items-center gap-2 shadow-none">
+                <button
+                  type="button"
+                  onClick={() => insertBlankPage(bodyPages.length)}
+                  className="flex items-center justify-center gap-2 py-2 px-5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:bg-[#ffd731] text-black dark:text-white dark:hover:text-black text-xs font-bold tracking-[0.032em] uppercase transition-all cursor-pointer active:scale-95"
+                >
+                  <span>＋</span>
+                  <span>Add Blank Page</span>
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       </div>
     </div>
