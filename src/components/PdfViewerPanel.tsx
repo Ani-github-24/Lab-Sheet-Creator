@@ -1,14 +1,9 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Document, Page, pdfjs } from 'react-pdf';
+import { Document, Page } from 'react-pdf';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
+import '../utils/pdfWorker';
 import { useLabStore } from '../store';
-
-// Set up worker using Vite's URL handling for local node_modules resolving
-pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url,
-).toString();
 
 const PdfViewerPanel: React.FC = () => {
   const file = useLabStore((state) => state.pdfFile);
@@ -26,6 +21,21 @@ const PdfViewerPanel: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const documentContainerRef = useRef<HTMLDivElement>(null);
+  const [pageWidth, setPageWidth] = useState<number>(550);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const updateWidth = () => {
+      setPageWidth(Math.max(260, el.clientWidth - 48));
+    };
+    updateWidth();
+
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const onFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = event.target.files?.[0];
@@ -108,7 +118,7 @@ const PdfViewerPanel: React.FC = () => {
   };
 
   return (
-    <div className="w-1/2 bg-[#f0f6fc] dark:bg-[#0f172a] border-r border-black dark:border-white/20 flex flex-col relative h-full">
+    <div className="w-full lg:w-1/2 h-1/2 lg:h-full bg-[#f0f6fc] dark:bg-[#0f172a] border-b lg:border-b-0 lg:border-r border-black dark:border-white/20 flex flex-col relative">
       {/* Header */}
       <div className="p-4 px-6 bg-white dark:bg-[#1e293b] border-b border-black dark:border-white/20 z-10 sticky top-0 shrink-0 flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -170,7 +180,7 @@ const PdfViewerPanel: React.FC = () => {
                     pageNumber={index + 1}
                     renderTextLayer={true}
                     renderAnnotationLayer={true}
-                    width={containerRef.current ? containerRef.current.clientWidth - 48 : 550}
+                    width={pageWidth}
                   />
                 </div>
               ))}

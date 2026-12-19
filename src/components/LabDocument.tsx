@@ -769,7 +769,11 @@ const LabDocument: React.FC<LabDocumentProps> = ({
                           key={lIdx}
                           style={lIdx === 0 ? styles.screenshotPlaceholderTitle : styles.screenshotPlaceholderSub}
                         >
-                          {sanitizeForPdf(line)}
+                          <PdfInlineText
+                            text={line}
+                            baseFont={baseFont}
+                            fontSize={lIdx === 0 ? 10 : 9}
+                          />
                         </Text>
                       ))}
                     </View>

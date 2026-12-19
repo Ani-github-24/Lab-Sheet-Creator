@@ -23,9 +23,13 @@ const metadataFields: { key: keyof LabMetadata; label: string; placeholder: stri
 
 interface FrontPageEditorProps {
   initiallyOpen?: boolean;
+  hideHeader?: boolean;
 }
 
-const FrontPageEditor: React.FC<FrontPageEditorProps> = ({ initiallyOpen = false }) => {
+const FrontPageEditor: React.FC<FrontPageEditorProps> = ({
+  initiallyOpen = false,
+  hideHeader = false,
+}) => {
   const metadata = useLabStore((state) => state.metadata);
   const updateMetadata = useLabStore((state) => state.updateMetadata);
   const updateLogo = useLabStore((state) => state.updateLogo);
@@ -67,11 +71,14 @@ const FrontPageEditor: React.FC<FrontPageEditorProps> = ({ initiallyOpen = false
 
   const handleSavePreset = useCallback(() => {
     if (!metadata.courseTitle.trim()) return;
-    saveCoursePreset({
+    const savedId = saveCoursePreset({
       title: metadata.courseTitle,
       code: metadata.courseCode,
       faculty: metadata.coordinatorName,
     });
+    if (savedId) {
+      setSelectedPreset(savedId);
+    }
     setSaveStatus('saved');
   }, [metadata.courseTitle, metadata.courseCode, metadata.coordinatorName, saveCoursePreset]);
 
@@ -88,24 +95,38 @@ const FrontPageEditor: React.FC<FrontPageEditorProps> = ({ initiallyOpen = false
   const canSave = metadata.courseTitle.trim().length > 0 && !isDuplicate;
 
   return (
-    <div className="bg-white dark:bg-[#1e293b] rounded-[24px] border border-black dark:border-white/20 overflow-hidden mb-4 transition-all">
-      <button
-        onClick={() => setIsOpen(!isOpen)}
-        className="w-full flex items-center justify-between p-5 bg-white dark:bg-[#1e293b] hover:bg-[#f8fafc] dark:hover:bg-[#334155] transition-colors focus:outline-none cursor-pointer"
-      >
-        <div className="flex items-center gap-2.5">
-          <span className="w-2.5 h-2.5 rounded-full bg-[#55db9c] border border-black"></span>
-          <h3 className="font-display font-extrabold text-xl uppercase tracking-tight text-black dark:text-white">
-            Edit Cover Page Details
-          </h3>
-        </div>
-        <span className="w-8 h-8 rounded-full border border-black dark:border-white/30 flex items-center justify-center font-bold text-xs text-black dark:text-white">
-          {isOpen ? '▲' : '▼'}
-        </span>
-      </button>
+    <div
+      className={
+        hideHeader
+          ? 'bg-white dark:bg-[#1e293b] transition-all'
+          : 'bg-white dark:bg-[#1e293b] rounded-[24px] border border-black dark:border-white/20 overflow-hidden mb-4 transition-all'
+      }
+    >
+      {!hideHeader && (
+        <button
+          onClick={() => setIsOpen(!isOpen)}
+          className="w-full flex items-center justify-between p-5 bg-white dark:bg-[#1e293b] hover:bg-[#f8fafc] dark:hover:bg-[#334155] transition-colors focus:outline-none cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-[#55db9c] border border-black"></span>
+            <h3 className="font-display font-extrabold text-xl uppercase tracking-tight text-black dark:text-white">
+              Edit Cover Page Details
+            </h3>
+          </div>
+          <span className="w-8 h-8 rounded-full border border-black dark:border-white/30 flex items-center justify-center font-bold text-xs text-black dark:text-white">
+            {isOpen ? '▲' : '▼'}
+          </span>
+        </button>
+      )}
 
-      {isOpen && (
-        <div className="p-6 border-t border-black dark:border-white/20 bg-white dark:bg-[#1e293b] space-y-6">
+      {(isOpen || hideHeader) && (
+        <div
+          className={
+            hideHeader
+              ? 'space-y-6'
+              : 'p-6 border-t border-black dark:border-white/20 bg-white dark:bg-[#1e293b] space-y-6'
+          }
+        >
           {/* Custom Logo Upload Card */}
           <div className="p-4 border border-black dark:border-white/20 rounded-[20px] bg-[#dceeff] dark:bg-[#0f172a] flex flex-col sm:flex-row items-center gap-4">
             <div className="flex-1">

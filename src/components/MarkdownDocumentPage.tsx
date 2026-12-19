@@ -1,10 +1,12 @@
-import React, { ClipboardEvent, useEffect, useMemo, useRef, useState } from 'react';
-import { PDFDownloadLink } from '@react-pdf/renderer';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { LabMetadata, MarkdownDocCell, useLabStore } from '../store';
 import LabDocument from './LabDocument';
 import MarkdownRichText from './MarkdownRichText';
+import AppHeader from './AppHeader';
+import ScreenshotDropzone from './ScreenshotDropzone';
 import { SAMPLE_MARKDOWN } from '../utils/markdownParser';
 import { getPdfFileName } from '../utils/pdfFileName';
+import { downloadReactPdf } from '../utils/pdfDownload';
 
 interface CellInserterProps {
   index: number;
@@ -80,18 +82,6 @@ const DocCellCard: React.FC<DocCellCardProps> = ({ cell, index, total }) => {
   const handleSaveText = () => {
     updateMarkdownCell(cell.id, { content: draft });
     setIsEditing(false);
-  };
-
-  const handlePasteScreenshot = (e: ClipboardEvent<HTMLDivElement>) => {
-    const items = e.clipboardData.items;
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].type.includes('image')) {
-        e.preventDefault();
-        const blob = items[i].getAsFile();
-        if (blob) attachCellScreenshot(cell.id, blob);
-        return;
-      }
-    }
   };
 
   return (
@@ -251,44 +241,16 @@ const DocCellCard: React.FC<DocCellCardProps> = ({ cell, index, total }) => {
               </div>
             </div>
           ) : (
-            <div
-              tabIndex={0}
-              onPaste={handlePasteScreenshot}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const file = e.dataTransfer.files?.[0];
-                if (file && file.type.startsWith('image/')) {
-                  attachCellScreenshot(cell.id, file);
-                }
-              }}
-              className="border border-dashed border-black/45 dark:border-white/35 rounded-[14px] p-5 text-center bg-[#f8fafc] dark:bg-[#0f172a]/70 hover:bg-[#fff9d9] dark:hover:bg-[#1e293b] transition-colors cursor-pointer outline-none space-y-2"
+            <ScreenshotDropzone
+              compact
+              onAttachImage={(file) => attachCellScreenshot(cell.id, file)}
             >
               {cell.content && (
                 <p className="text-xs font-semibold text-black/80 dark:text-white/80 whitespace-pre-wrap">
                   {cell.content}
                 </p>
               )}
-              <p className="text-xs font-bold uppercase tracking-[0.032em] text-black dark:text-white">
-                Click here & press{' '}
-                <kbd className="bg-white dark:bg-[#334155] border border-black dark:border-white/30 rounded-full px-2 py-0.5 text-[10px] mx-1">
-                  Ctrl+V
-                </kbd>{' '}
-                to paste screenshot
-              </p>
-              <label className="inline-block cursor-pointer text-[11px] font-bold underline uppercase tracking-[0.032em] text-black dark:text-white">
-                or browse image file
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) attachCellScreenshot(cell.id, file);
-                  }}
-                />
-              </label>
-            </div>
+            </ScreenshotDropzone>
           )}
         </div>
       )}
@@ -299,23 +261,15 @@ const DocCellCard: React.FC<DocCellCardProps> = ({ cell, index, total }) => {
 interface MarkdownDocumentPageProps {
   onOpenCoverModal: () => void;
   onOpenHistoryModal: () => void;
-  darkModeToggle: React.ReactNode;
 }
 
 export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
   onOpenCoverModal,
   onOpenHistoryModal,
-  darkModeToggle,
 }) => {
   const metadata = useLabStore((state) => state.metadata);
-  const toggleFrontPage = useLabStore((state) => state.toggleFrontPage);
   const includeMdBorder = useLabStore((state) => state.includeMdBorder);
   const toggleMdBorder = useLabStore((state) => state.toggleMdBorder);
-  const goHome = useLabStore((state) => state.goHome);
-  const historyEntries = useLabStore((state) => state.historyEntries);
-  const lastSavedAt = useLabStore((state) => state.lastSavedAt);
-  const isSaving = useLabStore((state) => state.isSaving);
-  const localSyncStatus = useLabStore((state) => state.localSyncStatus);
   const saveHistorySnapshot = useLabStore((state) => state.saveHistorySnapshot);
   const rawMarkdown = useLabStore((state) => state.rawMarkdown);
   const markdownDocTitle = useLabStore((state) => state.markdownDocTitle);
@@ -329,6 +283,7 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
   const clearMarkdownDoc = useLabStore((state) => state.clearMarkdownDoc);
 
   const [viewMode, setViewMode] = useState<'split' | 'raw' | 'document'>('split');
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rawTextareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -368,7 +323,7 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
   const effectiveMetadata: LabMetadata = useMemo(
     () => ({
       ...metadata,
-      title: metadata.title || markdownDocTitle || 'Markdown Document',
+      title: markdownDocTitle || metadata.title || 'Markdown Document',
     }),
     [metadata, markdownDocTitle]
   );
@@ -412,38 +367,38 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
 
   const hasContent = markdownCells.length > 0;
 
+  const handleDownloadPdf = async () => {
+    if (!hasContent || isDownloadingPdf) return;
+    setIsDownloadingPdf(true);
+    try {
+      await downloadReactPdf(
+        <LabDocument
+          metadata={effectiveMetadata}
+          questions={[]}
+          docCells={markdownCells}
+          includeDocBorder={includeMdBorder}
+        />,
+        pdfFileName
+      );
+      saveHistorySnapshot(`Exported Markdown: ${effectiveMetadata.title}`).catch(console.error);
+    } catch (err) {
+      console.error('Markdown PDF export failed:', err);
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
+
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-[#dceeff] dark:bg-[#0f172a]">
       {/* Top Full-Screen Header */}
-      <header className="bg-white dark:bg-[#1e293b] border-b border-black dark:border-white/20 px-4 sm:px-6 py-3 shrink-0 z-20">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* Clickable Brand Name -> Home Page */}
-          <button
-            type="button"
-            onClick={goHome}
-            className="flex items-center gap-3 text-left cursor-pointer hover:opacity-80 transition-opacity"
-            title="Return to Home Page"
-          >
-            <div className="w-9 h-9 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] flex items-center justify-center font-display font-extrabold text-lg text-black dark:text-white shrink-0">
-              ⚡
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="font-display font-black text-2xl uppercase tracking-tight leading-none text-black dark:text-white">
-                  LAB SHEET CREATOR
-                </h1>
-                <span className="hidden md:inline-flex px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-[#e9ccff] text-black text-[10px] font-bold tracking-[0.032em] uppercase">
-                  Markdown Document
-                </span>
-              </div>
-              <p className="text-[11px] font-bold text-black/60 dark:text-white/60 uppercase tracking-[0.032em] mt-0.5">
-                {markdownCells.length} Blocks • Click title to go Home
-              </p>
-            </div>
-          </button>
-
-          {/* Header Controls: Front Page, View Mode, History, Dark Mode, Download PDF */}
-          <div className="flex flex-wrap items-center gap-2">
+      <AppHeader
+        badgeText="Markdown Document"
+        badgeColorClass="bg-[#e9ccff]"
+        subtitle={`${markdownCells.length} Blocks • Click title to go Home`}
+        onOpenCoverModal={onOpenCoverModal}
+        onOpenHistoryModal={onOpenHistoryModal}
+        extraControls={
+          <>
             {/* View Mode Switcher */}
             <div className="flex items-center rounded-full border border-black dark:border-white/30 bg-[#f8fafc] dark:bg-[#0f172a] p-0.5">
               {(['split', 'raw', 'document'] as const).map((mode) => (
@@ -462,21 +417,6 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
               ))}
             </div>
 
-            {/* Front Page Toggle */}
-            <button
-              type="button"
-              onClick={toggleFrontPage}
-              className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer flex items-center gap-1.5 ${
-                metadata.includeFrontPage
-                  ? 'bg-[#55db9c] text-black'
-                  : 'bg-[#e9e9e9] dark:bg-[#334155] text-black/70 dark:text-white/70'
-              }`}
-              title="Toggle Front Page in exported PDF"
-            >
-              <span>{metadata.includeFrontPage ? '✓' : '✕'}</span>
-              <span>Front Page: {metadata.includeFrontPage ? 'ON' : 'OFF'}</span>
-            </button>
-
             {/* Page Border Toggle */}
             <button
               type="button"
@@ -491,17 +431,6 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
               <span>{includeMdBorder ? '✓' : '✕'}</span>
               <span>Border: {includeMdBorder ? 'ON' : 'OFF'}</span>
             </button>
-
-            {metadata.includeFrontPage && (
-              <button
-                type="button"
-                onClick={onOpenCoverModal}
-                className="px-3 py-1.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:text-black text-black dark:text-white text-xs font-bold uppercase tracking-[0.032em] transition-colors cursor-pointer"
-                title="Customize Front Page details"
-              >
-                ⚙ Cover
-              </button>
-            )}
 
             {/* Undo & Redo Controls */}
             <div className="flex items-center gap-1">
@@ -532,67 +461,24 @@ export const MarkdownDocumentPage: React.FC<MarkdownDocumentPageProps> = ({
                 ↷
               </button>
             </div>
-
-            <button
-              type="button"
-              onClick={onOpenHistoryModal}
-              className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-colors cursor-pointer flex items-center gap-1.5 ${
-                isSaving || localSyncStatus === 'syncing'
-                  ? 'bg-[#ffd731] text-black'
-                  : 'bg-white dark:bg-[#334155] hover:bg-[#e9ccff] dark:hover:bg-[#475569] text-black dark:text-white'
-              }`}
-              title={
-                lastSavedAt
-                  ? `Auto-saved at ${new Date(lastSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — Click to open History`
-                  : 'Open History & Auto-save Snapshots'
-              }
-            >
-              <span>{isSaving || localSyncStatus === 'syncing' ? '●' : '🕘'}</span>
-              <span className="hidden sm:inline">
-                {isSaving || localSyncStatus === 'syncing' ? 'Saving...' : 'History'}
-              </span>
-              {historyEntries.length > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-black text-white dark:bg-[#ffd731] dark:text-black text-[10px] leading-none">
-                  {historyEntries.length}
-                </span>
-              )}
-            </button>
-
-            {darkModeToggle}
-
-            {/* Primary Download PDF */}
-            <PDFDownloadLink
-              document={
-                <LabDocument
-                  metadata={effectiveMetadata}
-                  questions={[]}
-                  docCells={markdownCells}
-                  includeDocBorder={includeMdBorder}
-                />
-              }
-              fileName={pdfFileName}
-            >
-              {({ loading }) => (
-                <button
-                  type="button"
-                  onClick={() => {
-                    saveHistorySnapshot(`Exported Markdown: ${effectiveMetadata.title}`).catch(console.error);
-                  }}
-                  disabled={loading || !hasContent}
-                  className={`px-4 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all flex items-center gap-1.5 ${
-                    loading || !hasContent
-                      ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 cursor-not-allowed'
-                      : 'bg-black hover:bg-neutral-800 text-white cursor-pointer active:scale-95'
-                  }`}
-                >
-                  <span>⬇</span>
-                  <span>{loading ? 'Generating...' : 'Download PDF'}</span>
-                </button>
-              )}
-            </PDFDownloadLink>
-          </div>
-        </div>
-      </header>
+          </>
+        }
+        primaryAction={
+          <button
+            type="button"
+            onClick={handleDownloadPdf}
+            disabled={isDownloadingPdf || !hasContent}
+            className={`px-4 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all flex items-center gap-1.5 ${
+              isDownloadingPdf || !hasContent
+                ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 cursor-not-allowed'
+                : 'bg-black hover:bg-neutral-800 text-white cursor-pointer active:scale-95'
+            }`}
+          >
+            <span>⬇</span>
+            <span>{isDownloadingPdf ? 'Generating...' : 'Download PDF'}</span>
+          </button>
+        }
+      />
 
       {/* Main Full-Screen Workspace Body */}
       <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">

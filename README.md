@@ -27,35 +27,31 @@ LabSheet Automator is a privacy-focused, client-side web application that elimin
 
 ## Key Features
 
-* **Smart PDF Text Extraction & Regex Parsing:** Built-in PDF reader with a Notion-style floating tooltip. Highlight a block of text, and the app automatically parses numbered lists (e.g., 1., 2., 3.) and splits them into distinct interactive workspace cards.
-* **Frictionless Clipboard Interception:** No more saving and uploading image files. Click a designated drop-zone and press `Ctrl+V` to instantly extract and inject terminal screenshots from your OS clipboard directly into the UI.
-* **Block-Based Document Architecture:** Structure your lab sheets like a pro. Add distinct "Subheading" blocks (e.g., "Part A: Networking") that automatically reset the numbering sequence for subsequent questions.
-* **Automated PDF Compilation:** Utilizes a strict layout engine (`@react-pdf/renderer`) that calculates A4 dimensions and automatically handles page breaks. A question and its accompanying screenshot will *never* be awkwardly sliced in half across two pages.
-* **100% Local & Offline Persistent:** Zero server costs and total privacy. The app uses the browser's native **IndexedDB** (via Dexie.js) to store high-resolution image blobs and state locally. You never lose your work on a page refresh, even without Wi-Fi.
-* **Dynamic University Templates:** Features a "Setup Gatekeeper" to ensure mandatory cover page metadata (Student Name, Roll Number, Course Code) is filled out. It also supports uploading custom university logos (saved locally as binary blobs) to match strict campus submission guidelines.
+* **Smart PDF Text Extraction & Regex Parsing:** Built-in PDF reader with a floating tooltip. Highlight a block of text, and the app automatically parses numbered lists (e.g., 1., 2., 3.) and splits them into distinct interactive workspace cards.
+* **Frictionless Clipboard Interception:** Click or drag-and-drop onto any screenshot zone and press `Ctrl+V` to inject terminal screenshots (or code snippets in the Lab Workspace) directly from your clipboard.
+* **Full-Screen Markdown (.md) Document Mode:** Paste or upload `.md` files with YAML frontmatter, LaTeX math, tables, code blocks, and screenshot placeholders—edit blocks in Split View or Document View and export bordered or borderless PDFs with an optional cover page.
+* **Colab PDF Merger:** Upload a printed Google Colab PDF, attach the university cover page, insert bordered blank A4 pages between pages, and apply a uniform border across every page.
+* **Block-Based Document Architecture & Reordering:** Structure lab sheets with drag-and-drop reordering, section subheadings, and full Undo/Redo support.
+* **Automated PDF Compilation:** Utilizes `@react-pdf/renderer` and `pdf-lib` to generate crisp A4 PDFs with university cover pages, custom logos, and automatic page wrapping.
+* **Local-First Persistence, History & PC Folder Sync:** Stores documents, course presets, and screenshots locally in **IndexedDB** (via Dexie.js), supports snapshot history, portable `.json` vault export/import, and optional direct PC folder auto-sync via the File System Access API.
 
 ## Technical Architecture & Stack
 
 * **Frontend Framework:** React (Vite) + TypeScript
-* **State Management:** Zustand (providing a single source of truth mapped across the UI and the PDF engine)
+* **State Management:** Zustand (single source of truth mapped across UI and PDF generation)
 * **Styling:** Tailwind CSS
-* **Document Engine:** `@react-pdf/renderer` (Declarative PDF rendering ensuring flawless physical layouts)
-* **Local Database:** Dexie.js (IndexedDB wrapper for safe, heavy image blob storage)
-* **PDF Parsing:** `pdfjs-dist` (Mozilla's PDF engine for text-layer extraction)
+* **Document Engine:** `@react-pdf/renderer` + `pdf-lib`
+* **Local Database:** Dexie.js (IndexedDB wrapper for binary image blobs, presets, and history snapshots)
+* **PDF Parsing:** `react-pdf` / `pdfjs-dist`
 
 ## Engineering Highlights
 
-Instead of taking the standard "Print to PDF" approach (which converts the HTML DOM to a canvas and frequently breaks layouts), this project utilizes a dual-layer architecture. The Zustand state feeds two completely separate trees:
-
-1. **The Interactive Web DOM** — For the drag-and-drop user workspace.
-2. **A Hidden, Declarative `<Document>` Tree** — Programs the physical A4 layout using strict `wrap={false}` constraints to guarantee unsplittable content blocks and precise alignment.
-
+Instead of taking the standard "Print to PDF" approach (which converts the HTML DOM to a canvas and frequently breaks layouts), this project generates PDFs directly from structured state using `@react-pdf/renderer` and `pdf-lib` on demand.
 
 ## ⚠️ Important Note
 
-* For the best experience, **make sure your browser is not configured to automatically delete cookies or site data**.
-* If you are using a **guest/private computer or browser profile**, your locally saved data may not persist after the session ends.
-* Since the application stores your work **locally** in the browser, make sure to download and save the file.
+* For the best experience, **make sure your browser is not configured to automatically delete site data**, or link a **PC Local Backup Folder** in the History modal so your work and presets auto-save to disk.
+* If you are using a **guest/private computer or browser profile**, export a `.json` vault backup or download your PDF before closing the browser.
 
 ## Run Locally
 
@@ -78,13 +74,10 @@ npm install
 npm run dev
 ```
 
-
 ## 📌 Future Improvements
 
-* Drag-and-drop question reordering
 * Multiple university template presets
 * OCR support for extracting text directly from screenshots
-* Import/export workspace backups
 * Collaborative editing mode
 * AI-assisted question categorization
 

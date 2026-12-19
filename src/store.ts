@@ -1,5 +1,12 @@
 import { create } from 'zustand';
-import { db, DBQuestion, DBCoursePreset, DBHistoryEntry, DBMarkdownDocCell, DBMarkdownDocState } from './db';
+import {
+  db,
+  DBQuestion,
+  DBCoursePreset,
+  DBHistoryEntry,
+  DBMarkdownDocCell,
+  DBMarkdownDocState,
+} from './db';
 import {
   ACTIVE_MARKDOWN_SETTING_KEY,
   DirectoryHandleWithPerms,
@@ -15,7 +22,8 @@ import {
   verifyFolderPermission,
   writeVaultToFolder,
 } from './utils/localFolderSync';
-import { parseMarkdownToDocCells } from './utils/markdownParser';
+import { parseMarkdownToDocCells, serializeCellsToMarkdown } from './utils/markdownParser';
+import { stripInlineMarkdown } from './utils/markdownFormatter';
 
 export interface LabMetadata {
   labNumber: string;
@@ -41,6 +49,7 @@ export interface LabQuestion {
   prefix: string;
   questionText: string;
   screenshotUrl: string | null;
+  imageBlob?: Blob | null;
   codeSnippet?: string;
   type?: 'question' | 'subheading';
 }
@@ -102,9 +111,10 @@ export interface LabState {
   metadata: LabMetadata;
   questions: LabQuestion[];
   pastQuestions: LabQuestion[][];
+  futureQuestions: LabQuestion[][];
   undo: () => void;
+  redo: () => void;
   isInitialized: boolean;
-  isSetupComplete: boolean;
   activePage: ActivePage;
   completeSetup: () => void;
   goHome: () => void;
@@ -143,10 +153,9 @@ export interface LabState {
   resetLogo: () => void;
   addBlankQuestion: (atIndex?: number) => void;
   addSubheading: (atIndex?: number) => void;
-  moveQuestion: (id: string, direction: 'up' | 'down') => void;
   setQuestions: (questions: LabQuestion[]) => void;
   customCoursePresets: CoursePreset[];
-  saveCoursePreset: (preset: { title: string; code: string; faculty: string }) => void;
+  saveCoursePreset: (preset: { title: string; code: string; faculty: string }) => string | null;
   deleteCoursePreset: (id: string) => void;
   isDarkMode: boolean;
   toggleDarkMode: () => void;
@@ -156,7 +165,6 @@ export interface LabState {
   showPdfViewer: boolean;
   setShowPdfViewer: (show: boolean) => void;
   togglePdfViewer: () => void;
-  importQuestions: (questions: LabQuestion[], mode?: 'replace' | 'append') => void;
   // History & Auto-save
   historyEntries: HistoryEntrySummary[];
   lastSavedAt: number | null;
@@ -184,12 +192,72 @@ const AUTOSAVE_ENTRY_ID = 'autosave-current';
 const AUTOSAVE_MARKDOWN_ID = 'autosave-markdown';
 const ACTIVE_PAGE_SESSION_KEY = 'labsheet-active-page';
 const MAX_SNAPSHOTS = 30;
+const MAX_QUESTION_UNDO = 60;
 const MAX_MARKDOWN_UNDO = 60;
+const FOLDER_SYNC_DEBOUNCE_MS = 2500;
+
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let markdownAutoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let folderSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastMarkdownUndoAt = 0;
 let activeFolderHandle: DirectoryHandleWithPerms | null = null;
 let pendingConflictHandle: DirectoryHandleWithPerms | null = null;
+
+function revokeUnusedUrls(candidateUrls: (string | null | undefined)[], retainedUrls: Set<string>) {
+  for (const url of candidateUrls) {
+    if (url && url.startsWith('blob:') && !retainedUrls.has(url)) {
+      URL.revokeObjectURL(url);
+    }
+  }
+}
+
+function collectQuestionUrls(
+  questions: LabQuestion[],
+  past: LabQuestion[][],
+  future: LabQuestion[][]
+): Set<string> {
+  const urls = new Set<string>();
+  const addList = (list: LabQuestion[]) => {
+    for (const q of list) {
+      if (q.screenshotUrl?.startsWith('blob:')) urls.add(q.screenshotUrl);
+    }
+  };
+  addList(questions);
+  past.forEach(addList);
+  future.forEach(addList);
+  return urls;
+}
+
+function collectMarkdownUrls(
+  cells: MarkdownDocCell[],
+  past: MarkdownUndoSnapshot[],
+  future: MarkdownUndoSnapshot[]
+): Set<string> {
+  const urls = new Set<string>();
+  const addCells = (list: MarkdownDocCell[]) => {
+    for (const c of list) {
+      if (c.screenshotUrl?.startsWith('blob:')) urls.add(c.screenshotUrl);
+    }
+  };
+  addCells(cells);
+  past.forEach((s) => addCells(s.markdownCells));
+  future.forEach((s) => addCells(s.markdownCells));
+  return urls;
+}
+
+function pushQuestionUndo(
+  state: LabState
+): { pastQuestions: LabQuestion[][]; futureQuestions: LabQuestion[][] } {
+  const nextPast = [...state.pastQuestions, state.questions];
+  if (nextPast.length > MAX_QUESTION_UNDO) {
+    const dropped = nextPast.shift();
+    if (dropped) {
+      const retained = collectQuestionUrls(state.questions, nextPast, []);
+      revokeUnusedUrls(dropped.map((q) => q.screenshotUrl), retained);
+    }
+  }
+  return { pastQuestions: nextPast, futureQuestions: [] };
+}
 
 function cloneMarkdownCells(cells: MarkdownDocCell[]): MarkdownDocCell[] {
   return cells.map((c) => ({ ...c }));
@@ -218,9 +286,23 @@ function recordMarkdownUndo(
   lastMarkdownUndoAt = now;
   const nextPast = [...state.pastMarkdown, makeMarkdownSnapshot(state)];
   if (nextPast.length > MAX_MARKDOWN_UNDO) {
-    nextPast.shift();
+    const dropped = nextPast.shift();
+    if (dropped) {
+      const retained = collectMarkdownUrls(state.markdownCells, nextPast, []);
+      revokeUnusedUrls(dropped.markdownCells.map((c) => c.screenshotUrl), retained);
+    }
   }
   return { pastMarkdown: nextPast, futureMarkdown: [] };
+}
+
+function deriveDocTitleFromCells(cells: MarkdownDocCell[], fallback = ''): string {
+  for (const c of cells) {
+    if (c.kind === 'text') {
+      const h1 = c.content.match(/^#\s+([^\r\n]+)/);
+      if (h1) return stripInlineMarkdown(h1[1].trim(), 'html');
+    }
+  }
+  return fallback;
 }
 
 function cellsToDbCells(cells: MarkdownDocCell[]): DBMarkdownDocCell[] {
@@ -245,6 +327,20 @@ function dbCellsToCells(dbCells: DBMarkdownDocCell[]): MarkdownDocCell[] {
   }));
 }
 
+async function persistMetadataToDB(newMetadata: LabMetadata) {
+  await db.transaction('rw', db.metadata, async () => {
+    const existing = await db.metadata.get(1);
+    const metaCopy = { ...newMetadata };
+    delete (metaCopy as Partial<LabMetadata>).logoUrl;
+    await db.metadata.put({
+      ...metaCopy,
+      logoUrl: null,
+      id: 1,
+      logoBlob: existing?.logoBlob ?? null,
+    });
+  });
+}
+
 async function persistMarkdownDocToDB() {
   const state = useLabStore.getState();
   const payload: DBMarkdownDocState = {
@@ -259,27 +355,11 @@ async function persistMarkdownDocToDB() {
   });
 }
 
-function scheduleMarkdownAutoSave() {
-  useLabStore.setState({ isSaving: true });
-  if (markdownAutoSaveTimer) clearTimeout(markdownAutoSaveTimer);
-  markdownAutoSaveTimer = setTimeout(async () => {
-    try {
-      await persistMarkdownDocToDB();
-      const s = useLabStore.getState();
-      if (s.rawMarkdown.trim() || s.markdownCells.length > 0) {
-        await persistHistoryRecord('autosave', undefined, 'markdown');
-      } else {
-        useLabStore.setState({ lastSavedAt: Date.now(), isSaving: false });
-        await syncVaultToActiveFolder();
-      }
-    } catch (err) {
-      console.error('Markdown auto-save failed:', err);
-      useLabStore.setState({ isSaving: false });
-    }
-  }, 500);
-}
-
 async function syncVaultToActiveFolder() {
+  if (folderSyncTimer) {
+    clearTimeout(folderSyncTimer);
+    folderSyncTimer = null;
+  }
   if (!activeFolderHandle) return;
   try {
     const perm = await verifyFolderPermission(activeFolderHandle, false);
@@ -305,14 +385,52 @@ async function syncVaultToActiveFolder() {
   }
 }
 
+function scheduleFolderSync() {
+  if (!activeFolderHandle) return;
+  if (folderSyncTimer) clearTimeout(folderSyncTimer);
+  folderSyncTimer = setTimeout(() => {
+    syncVaultToActiveFolder();
+  }, FOLDER_SYNC_DEBOUNCE_MS);
+}
+
+function scheduleMarkdownAutoSave() {
+  useLabStore.setState({ isSaving: true });
+  if (markdownAutoSaveTimer) clearTimeout(markdownAutoSaveTimer);
+  markdownAutoSaveTimer = setTimeout(async () => {
+    try {
+      await persistMarkdownDocToDB();
+      const s = useLabStore.getState();
+      if (s.rawMarkdown.trim() || s.markdownCells.length > 0) {
+        await persistHistoryRecord('autosave', undefined, 'markdown', { immediateFolderSync: false });
+      } else {
+        useLabStore.setState({ lastSavedAt: Date.now(), isSaving: false });
+        scheduleFolderSync();
+      }
+    } catch (err) {
+      console.error('Markdown auto-save failed:', err);
+      useLabStore.setState({ isSaving: false });
+    }
+  }, 500);
+}
+
 async function reloadStoreStateFromDB(openWorkspace = false) {
   const prevState = useLabStore.getState();
   if (prevState.metadata.logoUrl) {
     URL.revokeObjectURL(prevState.metadata.logoUrl);
   }
-  prevState.questions.forEach((q) => {
-    if (q.screenshotUrl) URL.revokeObjectURL(q.screenshotUrl);
-  });
+  const allPrevQuestionUrls = collectQuestionUrls(
+    prevState.questions,
+    prevState.pastQuestions,
+    prevState.futureQuestions
+  );
+  revokeUnusedUrls(Array.from(allPrevQuestionUrls), new Set());
+
+  const allPrevMarkdownUrls = collectMarkdownUrls(
+    prevState.markdownCells,
+    prevState.pastMarkdown,
+    prevState.futureMarkdown
+  );
+  revokeUnusedUrls(Array.from(allPrevMarkdownUrls), new Set());
 
   const [dbMetadata, dbQuestions, dbPresets, dbHistory, dbMdSetting] = await Promise.all([
     db.metadata.get(1),
@@ -322,16 +440,19 @@ async function reloadStoreStateFromDB(openWorkspace = false) {
     db.settings.get(ACTIVE_MARKDOWN_SETTING_KEY),
   ]);
 
-  const loadedMetadata: LabMetadata = dbMetadata ? { ...defaultMetadata, ...dbMetadata } : { ...defaultMetadata };
+  const loadedMetadata: LabMetadata = dbMetadata
+    ? { ...defaultMetadata, ...dbMetadata }
+    : { ...defaultMetadata };
   delete (loadedMetadata as { id?: number }).id;
   delete (loadedMetadata as { logoBlob?: Blob | null }).logoBlob;
   loadedMetadata.logoUrl = dbMetadata?.logoBlob ? URL.createObjectURL(dbMetadata.logoBlob) : null;
 
   const loadedQuestions: LabQuestion[] = dbQuestions.map((q) => ({
     id: q.id,
-    prefix: q.prefix !== undefined ? q.prefix : (q.type === 'subheading' ? '' : String(q.order) + '.'),
+    prefix: q.prefix !== undefined ? q.prefix : q.type === 'subheading' ? '' : String(q.order) + '.',
     questionText: q.questionText,
     screenshotUrl: q.imageBlob ? URL.createObjectURL(q.imageBlob) : null,
+    imageBlob: q.imageBlob ?? null,
     codeSnippet: q.codeSnippet,
     type: q.type || 'question',
   }));
@@ -357,6 +478,7 @@ async function reloadStoreStateFromDB(openWorkspace = false) {
     metadata: loadedMetadata,
     questions: loadedQuestions,
     pastQuestions: [],
+    futureQuestions: [],
     rawMarkdown: mdDocState?.rawMarkdown || '',
     markdownDocTitle: mdDocState?.markdownDocTitle || '',
     markdownCells: loadedMdCells,
@@ -365,7 +487,6 @@ async function reloadStoreStateFromDB(openWorkspace = false) {
     customCoursePresets: loadedPresets,
     historyEntries: dbHistory.map(toHistorySummary),
     lastSavedAt: autosaveEntry?.updatedAt ?? null,
-    isSetupComplete: openWorkspace ? true : prevState.isSetupComplete,
     activePage: openWorkspace ? 'workspace' : prevState.activePage,
   });
 }
@@ -380,7 +501,10 @@ function toHistorySummary(entry: DBHistoryEntry): HistoryEntrySummary {
     labNumber: entry.metadata.labNumber || '',
     courseCode: entry.metadata.courseCode || '',
     studentName: entry.metadata.studentName || '',
-    title: entry.docMode === 'markdown' ? (entry.markdownDocTitle || entry.metadata.title || '') : (entry.metadata.title || ''),
+    title:
+      entry.docMode === 'markdown'
+        ? entry.markdownDocTitle || entry.metadata.title || ''
+        : entry.metadata.title || '',
     questionCount: entry.questions.length,
     includeFrontPage: entry.metadata.includeFrontPage ?? true,
     docMode: entry.docMode || 'lab',
@@ -414,7 +538,6 @@ async function buildCurrentHistoryPayload(): Promise<{
     logoBlob: dbMeta?.logoBlob ?? null,
   };
 
-  // Prefer live state order/text and merge existing blobs by id
   const blobMap = new Map<string, Blob | null>();
   dbQuestions.forEach((q) => blobMap.set(q.id, q.imageBlob));
 
@@ -423,7 +546,7 @@ async function buildCurrentHistoryPayload(): Promise<{
     order: idx + 1,
     prefix: q.prefix,
     questionText: q.questionText,
-    imageBlob: blobMap.get(q.id) ?? null,
+    imageBlob: q.imageBlob !== undefined ? q.imageBlob : (blobMap.get(q.id) ?? null),
     codeSnippet: q.codeSnippet,
     type: q.type || 'question',
   }));
@@ -433,7 +556,6 @@ async function buildCurrentHistoryPayload(): Promise<{
 
 async function refreshHistoryList() {
   const all = await db.history.orderBy('updatedAt').reverse().toArray();
-  // Keep autosave pinned at top, snapshots sorted newest-first
   all.sort((a, b) => {
     if (a.kind === 'autosave' && b.kind !== 'autosave') return -1;
     if (b.kind === 'autosave' && a.kind !== 'autosave') return 1;
@@ -445,7 +567,8 @@ async function refreshHistoryList() {
 async function persistHistoryRecord(
   kind: 'autosave' | 'snapshot',
   customLabel?: string,
-  explicitMode?: 'lab' | 'markdown'
+  explicitMode?: 'lab' | 'markdown',
+  options?: { immediateFolderSync?: boolean }
 ) {
   try {
     const now = Date.now();
@@ -491,7 +614,6 @@ async function persistHistoryRecord(
 
     await db.history.put(entry);
 
-    // Prune oldest manual/auto snapshots beyond MAX_SNAPSHOTS
     if (kind === 'snapshot') {
       const snapshots = await db.history.where('kind').equals('snapshot').sortBy('updatedAt');
       if (snapshots.length > MAX_SNAPSHOTS) {
@@ -502,8 +624,12 @@ async function persistHistoryRecord(
 
     useLabStore.setState({ lastSavedAt: now, isSaving: false });
     await refreshHistoryList();
-    // Auto-sync full vault (metadata, presets, questions, history) to local disk folder if connected
-    await syncVaultToActiveFolder();
+
+    if (options?.immediateFolderSync) {
+      await syncVaultToActiveFolder();
+    } else {
+      scheduleFolderSync();
+    }
   } catch (err) {
     console.error('Failed to persist history record:', err);
     useLabStore.setState({ isSaving: false });
@@ -514,7 +640,7 @@ function scheduleAutoSave() {
   useLabStore.setState({ isSaving: true });
   if (autoSaveTimer) clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
-    persistHistoryRecord('autosave');
+    persistHistoryRecord('autosave', undefined, 'lab', { immediateFolderSync: false });
   }, 500);
 }
 
@@ -526,12 +652,14 @@ async function syncQuestionsPreservingBlobs(newQuestions: LabQuestion[]) {
 
     await db.questions.clear();
     const promises = newQuestions.map((q, idx) => {
+      const resolvedBlob =
+        q.imageBlob !== undefined ? q.imageBlob : (blobById.get(q.id) ?? null);
       const dbQuestion: DBQuestion = {
         id: q.id,
         order: idx + 1,
         prefix: q.prefix,
         questionText: q.questionText,
-        imageBlob: blobById.get(q.id) ?? null,
+        imageBlob: resolvedBlob,
         codeSnippet: q.codeSnippet,
         type: q.type || 'question',
       };
@@ -541,22 +669,20 @@ async function syncQuestionsPreservingBlobs(newQuestions: LabQuestion[]) {
   });
 }
 
-
-
 const defaultMetadata: LabMetadata = {
-  labNumber: "",
-  campus: "",
-  assignmentType: "",
-  title: "",
-  courseCode: "",
-  courseTitle: "",
-  semester: "",
-  academicYear: "",
-  batch: "",
-  studentName: "",
-  rollNumber: "",
-  dateOfSubmission: "",
-  coordinatorName: "",
+  labNumber: '',
+  campus: '',
+  assignmentType: '',
+  title: '',
+  courseCode: '',
+  courseTitle: '',
+  semester: '',
+  academicYear: '',
+  batch: '',
+  studentName: '',
+  rollNumber: '',
+  dateOfSubmission: '',
+  coordinatorName: '',
   logoUrl: null,
   fontFamily: 'Helvetica',
   includeFrontPage: true,
@@ -566,6 +692,7 @@ export const useLabStore = create<LabState>((set, get) => ({
   metadata: defaultMetadata,
   questions: [],
   pastQuestions: [],
+  futureQuestions: [],
   customCoursePresets: [],
   historyEntries: [],
   lastSavedAt: null,
@@ -585,23 +712,22 @@ export const useLabStore = create<LabState>((set, get) => ({
     });
   },
   isInitialized: false,
-  isSetupComplete: false,
   activePage: 'home',
   completeSetup: () => {
     sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'workspace');
-    set({ isSetupComplete: true, activePage: 'workspace' });
+    set({ activePage: 'workspace' });
   },
   goHome: () => {
     sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'home');
-    set({ isSetupComplete: false, activePage: 'home' });
+    set({ activePage: 'home' });
   },
   openMarkdownPage: () => {
     sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'markdown');
-    set({ isSetupComplete: false, activePage: 'markdown' });
+    set({ activePage: 'markdown' });
   },
   openMergePage: () => {
     sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'merge');
-    set({ isSetupComplete: false, activePage: 'merge' });
+    set({ activePage: 'merge' });
   },
   rawMarkdown: '',
   markdownDocTitle: '',
@@ -650,29 +776,65 @@ export const useLabStore = create<LabState>((set, get) => ({
       persistHistoryRecord('snapshot', options.saveSnapshotBefore, 'markdown').catch(console.error);
     }
 
+    const parsed = parseMarkdownToDocCells(md);
+    const hasFrontmatterUpdates = Object.keys(parsed.metadataUpdates).length > 0;
+    let nextMetadata: LabMetadata | null = null;
+
+    if (hasFrontmatterUpdates) {
+      nextMetadata = { ...cur.metadata, ...parsed.metadataUpdates };
+      persistMetadataToDB(nextMetadata).catch(console.error);
+    }
+
     set((state) => {
       const isLargeJump =
         Boolean(options?.saveSnapshotBefore) ||
         Math.abs(md.length - state.rawMarkdown.length) > 12;
       const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, isLargeJump);
 
-      const prevScreenshots = state.markdownCells.filter((c) => c.kind === 'screenshot' && c.screenshotUrl);
-      const parsed = parseMarkdownToDocCells(md);
+      const prevScreenshots = state.markdownCells.filter(
+        (c) => c.kind === 'screenshot' && c.screenshotUrl
+      );
+      const usedPrevIndices = new Set<number>();
+      let fallbackShotIdx = 0;
 
-      let shotIdx = 0;
       const nextCells = parsed.cells.map((cell) => {
-        if (cell.kind === 'screenshot' && !cell.screenshotUrl && shotIdx < prevScreenshots.length) {
-          const reused = prevScreenshots[shotIdx++];
-          return {
-            ...cell,
-            screenshotUrl: reused.screenshotUrl,
-            imageBlob: reused.imageBlob ?? null,
-          };
+        if (cell.kind !== 'screenshot') return cell;
+
+        // Match local-screenshot-<n> emitted by serializeCellsToMarkdown
+        const localMatch = cell.screenshotUrl?.match(/^local-screenshot-(\d+)$/);
+        if (localMatch) {
+          const targetIdx = Number(localMatch[1]) - 1;
+          const matched = prevScreenshots[targetIdx];
+          if (matched) {
+            usedPrevIndices.add(targetIdx);
+            return {
+              ...cell,
+              screenshotUrl: matched.screenshotUrl,
+              imageBlob: matched.imageBlob ?? null,
+            };
+          }
         }
+
+        if (!cell.screenshotUrl) {
+          while (fallbackShotIdx < prevScreenshots.length && usedPrevIndices.has(fallbackShotIdx)) {
+            fallbackShotIdx++;
+          }
+          if (fallbackShotIdx < prevScreenshots.length) {
+            usedPrevIndices.add(fallbackShotIdx);
+            const reused = prevScreenshots[fallbackShotIdx++];
+            return {
+              ...cell,
+              screenshotUrl: reused.screenshotUrl,
+              imageBlob: reused.imageBlob ?? null,
+            };
+          }
+        }
+
         return cell;
       });
 
       return {
+        ...(nextMetadata ? { metadata: nextMetadata } : {}),
         rawMarkdown: md,
         markdownDocTitle: parsed.firstHeadingTitle,
         markdownCells: nextCells,
@@ -697,7 +859,12 @@ export const useLabStore = create<LabState>((set, get) => ({
       const next = [...state.markdownCells];
       const clamped = Math.max(0, Math.min(atIndex, next.length));
       next.splice(clamped, 0, newCell);
-      return { markdownCells: next, pastMarkdown, futureMarkdown };
+      return {
+        markdownCells: next,
+        rawMarkdown: serializeCellsToMarkdown(next, state.rawMarkdown),
+        pastMarkdown,
+        futureMarkdown,
+      };
     });
     scheduleMarkdownAutoSave();
   },
@@ -710,10 +877,13 @@ export const useLabStore = create<LabState>((set, get) => ({
         target !== undefined &&
         Math.abs(patch.content.length - target.content.length) > 12;
       const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, isLarge);
+      const nextCells = state.markdownCells.map((cell) =>
+        cell.id === id ? { ...cell, ...patch } : cell
+      );
       return {
-        markdownCells: state.markdownCells.map((cell) =>
-          cell.id === id ? { ...cell, ...patch } : cell
-        ),
+        markdownCells: nextCells,
+        rawMarkdown: serializeCellsToMarkdown(nextCells, state.rawMarkdown),
+        markdownDocTitle: deriveDocTitleFromCells(nextCells, state.markdownDocTitle),
         pastMarkdown,
         futureMarkdown,
       };
@@ -725,10 +895,12 @@ export const useLabStore = create<LabState>((set, get) => ({
     const url = URL.createObjectURL(file);
     set((state) => {
       const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
+      const nextCells = state.markdownCells.map((cell) =>
+        cell.id === id ? { ...cell, screenshotUrl: url, imageBlob: file } : cell
+      );
       return {
-        markdownCells: state.markdownCells.map((cell) =>
-          cell.id === id ? { ...cell, screenshotUrl: url, imageBlob: file } : cell
-        ),
+        markdownCells: nextCells,
+        rawMarkdown: serializeCellsToMarkdown(nextCells, state.rawMarkdown),
         pastMarkdown,
         futureMarkdown,
       };
@@ -739,10 +911,12 @@ export const useLabStore = create<LabState>((set, get) => ({
   removeCellScreenshot: (id) => {
     set((state) => {
       const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
+      const nextCells = state.markdownCells.map((cell) =>
+        cell.id === id ? { ...cell, screenshotUrl: null, imageBlob: null } : cell
+      );
       return {
-        markdownCells: state.markdownCells.map((cell) =>
-          cell.id === id ? { ...cell, screenshotUrl: null, imageBlob: null } : cell
-        ),
+        markdownCells: nextCells,
+        rawMarkdown: serializeCellsToMarkdown(nextCells, state.rawMarkdown),
         pastMarkdown,
         futureMarkdown,
       };
@@ -753,8 +927,11 @@ export const useLabStore = create<LabState>((set, get) => ({
   deleteMarkdownCell: (id) => {
     set((state) => {
       const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
+      const nextCells = state.markdownCells.filter((c) => c.id !== id);
       return {
-        markdownCells: state.markdownCells.filter((c) => c.id !== id),
+        markdownCells: nextCells,
+        rawMarkdown: serializeCellsToMarkdown(nextCells, state.rawMarkdown),
+        markdownDocTitle: deriveDocTitleFromCells(nextCells, ''),
         pastMarkdown,
         futureMarkdown,
       };
@@ -771,7 +948,13 @@ export const useLabStore = create<LabState>((set, get) => ({
       const { pastMarkdown, futureMarkdown } = recordMarkdownUndo(state, true);
       const next = [...state.markdownCells];
       [next[idx], next[target]] = [next[target], next[idx]];
-      return { markdownCells: next, pastMarkdown, futureMarkdown };
+      return {
+        markdownCells: next,
+        rawMarkdown: serializeCellsToMarkdown(next, state.rawMarkdown),
+        markdownDocTitle: deriveDocTitleFromCells(next, state.markdownDocTitle),
+        pastMarkdown,
+        futureMarkdown,
+      };
     });
     scheduleMarkdownAutoSave();
   },
@@ -804,6 +987,7 @@ export const useLabStore = create<LabState>((set, get) => ({
       scheduleMarkdownAutoSave();
     });
   },
+
   pdfFile: null,
   colabPdfFile: null,
   showPdfViewer: localStorage.getItem('labsheet-show-pdf-viewer') === 'true',
@@ -821,25 +1005,6 @@ export const useLabStore = create<LabState>((set, get) => ({
     });
   },
 
-  importQuestions: (newQuestions, mode = 'replace') => {
-    const prevQuestions = get().questions;
-    // Save snapshot before replacing non-empty work so nothing is lost
-    if (mode === 'replace' && prevQuestions.length > 0) {
-      persistHistoryRecord('snapshot', `Before Markdown Import (${buildDefaultLabel(get().metadata, 'snapshot')})`).catch(console.error);
-    }
-
-    set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      const merged = mode === 'replace' ? newQuestions : [...state.questions, ...newQuestions];
-
-      syncQuestionsPreservingBlobs(merged)
-        .then(() => scheduleAutoSave())
-        .catch(console.error);
-
-      return { questions: merged, pastQuestions };
-    });
-  },
-
   toggleDarkMode: () => {
     set((state) => {
       const next = !state.isDarkMode;
@@ -852,10 +1017,7 @@ export const useLabStore = create<LabState>((set, get) => ({
     set((state) => {
       const next = !state.metadata.includeFrontPage;
       const newMetadata = { ...state.metadata, includeFrontPage: next };
-      db.transaction('rw', db.metadata, async () => {
-        const existing = await db.metadata.get(1);
-        await db.metadata.put({ ...newMetadata, id: 1, logoBlob: existing?.logoBlob ?? null });
-      })
+      persistMetadataToDB(newMetadata)
         .then(() => scheduleAutoSave())
         .catch(console.error);
       return { metadata: newMetadata };
@@ -870,25 +1032,34 @@ export const useLabStore = create<LabState>((set, get) => ({
     const currentMetadata = get().metadata;
     const backupPromise =
       currentQuestions.length > 0
-        ? persistHistoryRecord('snapshot', `Before Clear (${buildDefaultLabel(currentMetadata, 'snapshot')})`)
+        ? persistHistoryRecord(
+            'snapshot',
+            `Before Clear (${buildDefaultLabel(currentMetadata, 'snapshot')})`
+          )
         : Promise.resolve();
 
-    backupPromise
-      .finally(() => {
-        set((state) => {
-          // Clear questions from IndexedDB
-          db.questions.clear()
-            .then(() => scheduleAutoSave())
-            .catch(console.error);
+    backupPromise.finally(() => {
+      set((state) => {
+        db.questions
+          .clear()
+          .then(() => scheduleAutoSave())
+          .catch(console.error);
 
-          // Revoke object URLs to prevent memory leaks
-          state.questions.forEach((q) => {
-            if (q.screenshotUrl) URL.revokeObjectURL(q.screenshotUrl);
-          });
+        const allUrls = collectQuestionUrls(
+          state.questions,
+          state.pastQuestions,
+          state.futureQuestions
+        );
+        revokeUnusedUrls(Array.from(allUrls), new Set());
 
-          return { questions: [], pdfFile: null };
-        });
+        return {
+          questions: [],
+          pastQuestions: [],
+          futureQuestions: [],
+          pdfFile: null,
+        };
       });
+    });
   },
 
   undo: () => {
@@ -896,8 +1067,8 @@ export const useLabStore = create<LabState>((set, get) => ({
       if (state.pastQuestions.length === 0) return state;
       const newPast = [...state.pastQuestions];
       const previousQuestions = newPast.pop()!;
+      const nextFuture = [state.questions, ...state.futureQuestions].slice(0, MAX_QUESTION_UNDO);
 
-      // Update Dexie to match the restored state while preserving blobs where available
       syncQuestionsPreservingBlobs(previousQuestions)
         .then(() => scheduleAutoSave())
         .catch(console.error);
@@ -905,6 +1076,25 @@ export const useLabStore = create<LabState>((set, get) => ({
       return {
         questions: previousQuestions,
         pastQuestions: newPast,
+        futureQuestions: nextFuture,
+      };
+    });
+  },
+
+  redo: () => {
+    set((state) => {
+      if (state.futureQuestions.length === 0) return state;
+      const [nextQuestions, ...restFuture] = state.futureQuestions;
+      const nextPast = [...state.pastQuestions, state.questions].slice(-MAX_QUESTION_UNDO);
+
+      syncQuestionsPreservingBlobs(nextQuestions)
+        .then(() => scheduleAutoSave())
+        .catch(console.error);
+
+      return {
+        questions: nextQuestions,
+        pastQuestions: nextPast,
+        futureQuestions: restFuture,
       };
     });
   },
@@ -914,10 +1104,9 @@ export const useLabStore = create<LabState>((set, get) => ({
     if (isInitialized) return;
 
     try {
-      // Load metadata
       const dbMetadata = await db.metadata.get(1);
-      const initialMetadata = dbMetadata ? { ...dbMetadata } : defaultMetadata;
-      if (dbMetadata) delete (initialMetadata as any).id;
+      const initialMetadata = dbMetadata ? { ...defaultMetadata, ...dbMetadata } : defaultMetadata;
+      if (dbMetadata) delete (initialMetadata as { id?: number }).id;
 
       if (dbMetadata && dbMetadata.logoBlob) {
         initialMetadata.logoUrl = URL.createObjectURL(dbMetadata.logoBlob);
@@ -925,18 +1114,17 @@ export const useLabStore = create<LabState>((set, get) => ({
         initialMetadata.logoUrl = null;
       }
 
-      // Load questions
       const dbQuestions = await db.questions.orderBy('order').toArray();
       const initialQuestions: LabQuestion[] = dbQuestions.map((q) => ({
         id: q.id,
-        prefix: q.prefix !== undefined ? q.prefix : (q.type === 'subheading' ? '' : String(q.order) + "."),
+        prefix: q.prefix !== undefined ? q.prefix : q.type === 'subheading' ? '' : String(q.order) + '.',
         questionText: q.questionText,
         screenshotUrl: q.imageBlob ? URL.createObjectURL(q.imageBlob) : null,
+        imageBlob: q.imageBlob ?? null,
         codeSnippet: q.codeSnippet,
         type: q.type || 'question',
       }));
 
-      // Load custom course presets
       const dbPresets = await db.coursePresets.toArray();
       const initialPresets: CoursePreset[] = dbPresets.map((p) => ({
         id: p.id,
@@ -945,7 +1133,6 @@ export const useLabStore = create<LabState>((set, get) => ({
         faculty: p.faculty,
       }));
 
-      // Load history summaries & active Markdown doc
       const [dbHistory, dbMdSetting] = await Promise.all([
         db.history.orderBy('updatedAt').reverse().toArray(),
         db.settings.get(ACTIVE_MARKDOWN_SETTING_KEY),
@@ -965,7 +1152,6 @@ export const useLabStore = create<LabState>((set, get) => ({
       });
       const autosaveEntry = dbHistory.find((h) => h.kind === 'autosave');
 
-      // Check persisted local folder sync handle if browser supports File System Access API
       let initialSyncStatus: LocalSyncStatus = isFileSystemAccessSupported()
         ? 'disconnected'
         : 'unsupported';
@@ -1000,12 +1186,10 @@ export const useLabStore = create<LabState>((set, get) => ({
         localSyncStatus: initialSyncStatus,
         localFolderName: initialFolderName,
         activePage: initialActivePage,
-        isSetupComplete: initialActivePage === 'workspace',
         isInitialized: true,
       });
     } catch (error) {
-      console.error("Failed to initialize store from DB:", error);
-      // Fallback to defaults
+      console.error('Failed to initialize store from DB:', error);
       set({ isInitialized: true });
     }
   },
@@ -1013,11 +1197,7 @@ export const useLabStore = create<LabState>((set, get) => ({
   updateMetadata: (fields) => {
     set((state) => {
       const newMetadata = { ...state.metadata, ...fields };
-      // Save to Dexie asynchronously while preserving logoBlob
-      db.transaction('rw', db.metadata, async () => {
-        const existing = await db.metadata.get(1);
-        await db.metadata.put({ ...newMetadata, id: 1, logoBlob: existing?.logoBlob ?? null });
-      })
+      persistMetadataToDB(newMetadata)
         .then(() => scheduleAutoSave())
         .catch(console.error);
       return { metadata: newMetadata };
@@ -1027,17 +1207,17 @@ export const useLabStore = create<LabState>((set, get) => ({
   updateLogo: (file) => {
     set((state) => {
       const url = URL.createObjectURL(file);
-
       if (state.metadata.logoUrl) {
         URL.revokeObjectURL(state.metadata.logoUrl);
       }
 
       const newMetadata = { ...state.metadata, logoUrl: url };
 
-      // Upsert metadata record in Dexie asynchronously
       db.transaction('rw', db.metadata, async () => {
         const existing = await db.metadata.get(1);
-        await db.metadata.put({ ...(existing || newMetadata), ...newMetadata, id: 1, logoBlob: file });
+        const metaCopy = { ...newMetadata };
+        delete (metaCopy as Partial<LabMetadata>).logoUrl;
+        await db.metadata.put({ ...(existing || metaCopy), ...metaCopy, logoUrl: null, id: 1, logoBlob: file });
       })
         .then(() => scheduleAutoSave())
         .catch(console.error);
@@ -1055,7 +1235,9 @@ export const useLabStore = create<LabState>((set, get) => ({
 
       db.transaction('rw', db.metadata, async () => {
         const existing = await db.metadata.get(1);
-        await db.metadata.put({ ...(existing || newMetadata), ...newMetadata, id: 1, logoBlob: null });
+        const metaCopy = { ...newMetadata };
+        delete (metaCopy as Partial<LabMetadata>).logoUrl;
+        await db.metadata.put({ ...(existing || metaCopy), ...metaCopy, logoUrl: null, id: 1, logoBlob: null });
       })
         .then(() => scheduleAutoSave())
         .catch(console.error);
@@ -1066,44 +1248,48 @@ export const useLabStore = create<LabState>((set, get) => ({
 
   addQuestion: (text, customPrefix) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
       const order = state.questions.length + 1;
       const newQuestion: LabQuestion = {
         id: crypto.randomUUID(),
         prefix: customPrefix || '',
         questionText: text,
         screenshotUrl: null,
+        imageBlob: null,
         type: 'question',
       };
 
       const newDbQuestion: DBQuestion = {
         id: newQuestion.id,
-        order: order,
+        order,
         prefix: newQuestion.prefix,
         questionText: newQuestion.questionText,
         imageBlob: null,
         type: 'question',
       };
 
-      db.questions.put(newDbQuestion)
+      db.questions
+        .put(newDbQuestion)
         .then(() => scheduleAutoSave())
         .catch(console.error);
 
       return {
         questions: [...state.questions, newQuestion],
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   addBlankQuestion: (atIndex?: number) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
       const newQuestion: LabQuestion = {
         id: crypto.randomUUID(),
         prefix: '',
         questionText: '',
         screenshotUrl: null,
+        imageBlob: null,
         codeSnippet: undefined,
         type: 'question',
       };
@@ -1122,18 +1308,20 @@ export const useLabStore = create<LabState>((set, get) => ({
       return {
         questions: newQuestions,
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   addSubheading: (atIndex?: number) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
       const newQuestion: LabQuestion = {
         id: crypto.randomUUID(),
         prefix: '',
         questionText: 'New Section',
         screenshotUrl: null,
+        imageBlob: null,
         codeSnippet: undefined,
         type: 'subheading',
       };
@@ -1152,45 +1340,14 @@ export const useLabStore = create<LabState>((set, get) => ({
       return {
         questions: newQuestions,
         pastQuestions,
+        futureQuestions,
       };
-    });
-  },
-
-  moveQuestion: (id, direction) => {
-    set((state) => {
-      const index = state.questions.findIndex((q) => q.id === id);
-      if (index === -1) return state;
-      if (direction === 'up' && index === 0) return state;
-      if (direction === 'down' && index === state.questions.length - 1) return state;
-
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      const newQuestions = [...state.questions];
-      const targetIndex = direction === 'up' ? index - 1 : index + 1;
-
-      // Swap
-      [newQuestions[index], newQuestions[targetIndex]] = [newQuestions[targetIndex], newQuestions[index]];
-
-      // Update Dexie
-      db.transaction('rw', db.questions, async () => {
-        const promises = newQuestions.map(async (q, idx) => {
-          const dbQ = await db.questions.get(q.id);
-          if (dbQ) {
-            await db.questions.update(q.id, { order: idx + 1 });
-          }
-        });
-        await Promise.all(promises);
-      })
-        .then(() => scheduleAutoSave())
-        .catch(console.error);
-
-      return { questions: newQuestions, pastQuestions };
     });
   },
 
   setQuestions: (newQuestions) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      // Update Dexie
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
       db.transaction('rw', db.questions, async () => {
         const promises = newQuestions.map(async (q, idx) => {
           const dbQ = await db.questions.get(q.id);
@@ -1203,16 +1360,15 @@ export const useLabStore = create<LabState>((set, get) => ({
         .then(() => scheduleAutoSave())
         .catch(console.error);
 
-      return { questions: newQuestions, pastQuestions };
+      return { questions: newQuestions, pastQuestions, futureQuestions };
     });
   },
 
   removeQuestion: (id) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
       const filteredQuestions = state.questions.filter((q) => q.id !== id);
 
-      // Update Dexie
       db.transaction('rw', db.questions, async () => {
         await db.questions.delete(id);
 
@@ -1230,15 +1386,16 @@ export const useLabStore = create<LabState>((set, get) => ({
       return {
         questions: filteredQuestions,
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   editQuestionText: (id, newText) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      // Update Dexie asynchronously
-      db.questions.update(id, { questionText: newText })
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
+      db.questions
+        .update(id, { questionText: newText })
         .then(() => scheduleAutoSave())
         .catch(console.error);
 
@@ -1247,15 +1404,16 @@ export const useLabStore = create<LabState>((set, get) => ({
           q.id === id ? { ...q, questionText: newText } : q
         ),
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   editQuestionPrefix: (id, newPrefix) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      // Update Dexie asynchronously
-      db.questions.update(id, { prefix: newPrefix })
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
+      db.questions
+        .update(id, { prefix: newPrefix })
         .then(() => scheduleAutoSave())
         .catch(console.error);
 
@@ -1264,59 +1422,54 @@ export const useLabStore = create<LabState>((set, get) => ({
           q.id === id ? { ...q, prefix: newPrefix } : q
         ),
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   attachScreenshot: (id, file) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      // Generate local URL for immediate UI update
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
       const url = URL.createObjectURL(file);
 
-      // Update Dexie asynchronously
-      db.questions.update(id, { imageBlob: file })
+      db.questions
+        .update(id, { imageBlob: file })
         .then(() => scheduleAutoSave())
         .catch(console.error);
 
       return {
-        questions: state.questions.map((q) => {
-          if (q.id === id) {
-            // Revoke old URL to prevent memory leaks
-            if (q.screenshotUrl) URL.revokeObjectURL(q.screenshotUrl);
-            return { ...q, screenshotUrl: url };
-          }
-          return q;
-        }),
+        questions: state.questions.map((q) =>
+          q.id === id ? { ...q, screenshotUrl: url, imageBlob: file } : q
+        ),
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   removeScreenshot: (id) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      db.questions.update(id, { imageBlob: null })
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
+      db.questions
+        .update(id, { imageBlob: null })
         .then(() => scheduleAutoSave())
         .catch(console.error);
 
       return {
-        questions: state.questions.map((q) => {
-          if (q.id === id) {
-            if (q.screenshotUrl) URL.revokeObjectURL(q.screenshotUrl);
-            return { ...q, screenshotUrl: null };
-          }
-          return q;
-        }),
+        questions: state.questions.map((q) =>
+          q.id === id ? { ...q, screenshotUrl: null, imageBlob: null } : q
+        ),
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   updateCodeSnippet: (id, code) => {
     set((state) => {
-      const pastQuestions = [...state.pastQuestions, state.questions];
-      db.questions.update(id, { codeSnippet: code })
+      const { pastQuestions, futureQuestions } = pushQuestionUndo(state);
+      db.questions
+        .update(id, { codeSnippet: code })
         .then(() => scheduleAutoSave())
         .catch(console.error);
 
@@ -1325,32 +1478,37 @@ export const useLabStore = create<LabState>((set, get) => ({
           q.id === id ? { ...q, codeSnippet: code } : q
         ),
         pastQuestions,
+        futureQuestions,
       };
     });
   },
 
   saveCoursePreset: (preset) => {
     const { customCoursePresets } = get();
-    const isDuplicate = customCoursePresets.some(
+    const existing = customCoursePresets.find(
       (p) => p.title === preset.title && p.code === preset.code && p.faculty === preset.faculty
     );
-    if (isDuplicate) return;
+    if (existing) return existing.id;
 
     const id = `custom-${Date.now()}`;
     const newPreset: CoursePreset = { id, ...preset };
     const dbPreset: DBCoursePreset = { id, ...preset };
 
-    db.coursePresets.put(dbPreset)
+    db.coursePresets
+      .put(dbPreset)
       .then(() => syncVaultToActiveFolder())
       .catch(console.error);
 
     set((state) => ({
       customCoursePresets: [...state.customCoursePresets, newPreset],
     }));
+
+    return id;
   },
 
   deleteCoursePreset: (id) => {
-    db.coursePresets.delete(id)
+    db.coursePresets
+      .delete(id)
       .then(() => syncVaultToActiveFolder())
       .catch(console.error);
 
@@ -1360,7 +1518,7 @@ export const useLabStore = create<LabState>((set, get) => ({
   },
 
   saveHistorySnapshot: async (label?: string) => {
-    await persistHistoryRecord('snapshot', label);
+    await persistHistoryRecord('snapshot', label, undefined, { immediateFolderSync: true });
   },
 
   restoreHistoryEntry: async (id: string) => {
@@ -1385,8 +1543,22 @@ export const useLabStore = create<LabState>((set, get) => ({
         const restoredCells = dbCellsToCells(entry.markdownCells || []);
         const nextPast =
           currentState.rawMarkdown.trim() || currentState.markdownCells.length > 0
-            ? [...currentState.pastMarkdown, makeMarkdownSnapshot(currentState)].slice(-MAX_MARKDOWN_UNDO)
+            ? [...currentState.pastMarkdown, makeMarkdownSnapshot(currentState)].slice(
+                -MAX_MARKDOWN_UNDO
+              )
             : currentState.pastMarkdown;
+
+        const retainedMdUrls = collectMarkdownUrls(restoredCells, nextPast, []);
+        revokeUnusedUrls(
+          Array.from(
+            collectMarkdownUrls(
+              currentState.markdownCells,
+              currentState.pastMarkdown,
+              currentState.futureMarkdown
+            )
+          ),
+          retainedMdUrls
+        );
 
         sessionStorage.setItem(ACTIVE_PAGE_SESSION_KEY, 'markdown');
         set({
@@ -1396,16 +1568,16 @@ export const useLabStore = create<LabState>((set, get) => ({
           pastMarkdown: nextPast,
           futureMarkdown: [],
           activePage: 'markdown',
-          isSetupComplete: false,
           lastSavedAt: Date.now(),
         });
 
         await persistMarkdownDocToDB();
-        await persistHistoryRecord('autosave', undefined, 'markdown');
+        await persistHistoryRecord('autosave', undefined, 'markdown', {
+          immediateFolderSync: true,
+        });
         return;
       }
 
-      // Lab Sheet restore
       if (currentState.questions.length > 0 && entry.id !== AUTOSAVE_ENTRY_ID) {
         await persistHistoryRecord(
           'snapshot',
@@ -1414,13 +1586,15 @@ export const useLabStore = create<LabState>((set, get) => ({
         );
       }
 
-      // Revoke old object URLs
       if (currentState.metadata.logoUrl) {
         URL.revokeObjectURL(currentState.metadata.logoUrl);
       }
-      currentState.questions.forEach((q) => {
-        if (q.screenshotUrl) URL.revokeObjectURL(q.screenshotUrl);
-      });
+      const allOldQuestionUrls = collectQuestionUrls(
+        currentState.questions,
+        currentState.pastQuestions,
+        currentState.futureQuestions
+      );
+      revokeUnusedUrls(Array.from(allOldQuestionUrls), new Set());
 
       const restoredMeta: LabMetadata = {
         ...defaultMetadata,
@@ -1433,16 +1607,17 @@ export const useLabStore = create<LabState>((set, get) => ({
         prefix: q.prefix,
         questionText: q.questionText,
         screenshotUrl: q.imageBlob ? URL.createObjectURL(q.imageBlob) : null,
+        imageBlob: q.imageBlob ?? null,
         codeSnippet: q.codeSnippet,
         type: q.type || 'question',
       }));
 
-      // Write restored state into active db tables
       await db.transaction('rw', [db.metadata, db.questions], async () => {
         const metaForDb = { ...restoredMeta };
         delete (metaForDb as Partial<LabMetadata>).logoUrl;
         await db.metadata.put({
           ...metaForDb,
+          logoUrl: null,
           id: 1,
           logoBlob: entry.metadata.logoBlob ?? null,
         });
@@ -1463,12 +1638,12 @@ export const useLabStore = create<LabState>((set, get) => ({
         metadata: restoredMeta,
         questions: restoredQuestions,
         pastQuestions: [],
+        futureQuestions: [],
         activePage: 'workspace',
-        isSetupComplete: true,
         lastSavedAt: Date.now(),
       });
 
-      await persistHistoryRecord('autosave', undefined, 'lab');
+      await persistHistoryRecord('autosave', undefined, 'lab', { immediateFolderSync: true });
     } catch (err) {
       console.error('Failed to restore history entry:', err);
     }
@@ -1498,7 +1673,8 @@ export const useLabStore = create<LabState>((set, get) => ({
     if (!isFileSystemAccessSupported()) {
       set({
         localSyncStatus: 'unsupported',
-        localSyncError: 'Your browser does not support direct folder sync. Use Export/Import Vault (.json) instead.',
+        localSyncError:
+          'Your browser does not support direct folder sync. Use Export/Import Vault (.json) instead.',
       });
       return 'error';
     }
@@ -1518,11 +1694,12 @@ export const useLabStore = create<LabState>((set, get) => ({
       const state = get();
       const hasCurrentData =
         state.questions.length > 0 ||
+        state.markdownCells.length > 0 ||
+        Boolean(state.rawMarkdown.trim()) ||
         state.customCoursePresets.length > 0 ||
         Boolean(state.metadata.courseCode || state.metadata.studentName || state.metadata.title);
 
       if (existingVault) {
-        // Fresh/cleaned browser -> auto-restore immediately from folder vault!
         if (!hasCurrentData) {
           activeFolderHandle = handle;
           await db.settings.put({ key: LOCAL_FOLDER_SETTING_KEY, value: handle });
@@ -1538,7 +1715,6 @@ export const useLabStore = create<LabState>((set, get) => ({
           return 'restored';
         }
 
-        // Both folder AND browser have data -> ask user safely before choosing direction
         pendingConflictHandle = handle;
         set({
           pendingFolderConflict: {
@@ -1550,7 +1726,6 @@ export const useLabStore = create<LabState>((set, get) => ({
         return 'conflict';
       }
 
-      // Empty folder -> save current DB state into folder immediately
       activeFolderHandle = handle;
       await db.settings.put({ key: LOCAL_FOLDER_SETTING_KEY, value: handle });
       set({
@@ -1567,7 +1742,12 @@ export const useLabStore = create<LabState>((set, get) => ({
       });
       return 'synced';
     } catch (err: unknown) {
-      if (err && typeof err === 'object' && 'name' in err && (err as { name: string }).name === 'AbortError') {
+      if (
+        err &&
+        typeof err === 'object' &&
+        'name' in err &&
+        (err as { name: string }).name === 'AbortError'
+      ) {
         return 'cancelled';
       }
       console.error('Failed to connect local folder:', err);
@@ -1594,7 +1774,6 @@ export const useLabStore = create<LabState>((set, get) => ({
       await db.settings.put({ key: LOCAL_FOLDER_SETTING_KEY, value: handle });
 
       if (choice === 'load-from-folder') {
-        // Snapshot current browser work first? Note: restoreVaultToDB replaces DB tables with the folder vault
         await restoreVaultToDB(conflict.vault);
         await reloadStoreStateFromDB(conflict.vault.questions.length > 0);
         set({
@@ -1662,6 +1841,10 @@ export const useLabStore = create<LabState>((set, get) => ({
   },
 
   disconnectLocalFolder: async () => {
+    if (folderSyncTimer) {
+      clearTimeout(folderSyncTimer);
+      folderSyncTimer = null;
+    }
     activeFolderHandle = null;
     pendingConflictHandle = null;
     await db.settings.delete(LOCAL_FOLDER_SETTING_KEY).catch(console.error);

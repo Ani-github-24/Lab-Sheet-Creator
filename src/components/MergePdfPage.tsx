@@ -1,21 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PDFDocument } from 'pdf-lib';
-import { Document, Page, pdfjs } from 'react-pdf';
+import { Document, Page } from 'react-pdf';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
+import '../utils/pdfWorker';
 import { useLabStore } from '../store';
+import AppHeader from './AppHeader';
 import { getPdfFileName } from '../utils/pdfFileName';
 import { MergeLayoutMode, MergePageSlot, mergeFrontPageWithPdf } from '../utils/pdfMerger';
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url
-).toString();
+const MERGE_LAYOUT_STORAGE_KEY = 'labsheet-merge-layout-mode';
+const MERGE_BORDER_STORAGE_KEY = 'labsheet-merge-border-all';
 
 interface MergePdfPageProps {
   onOpenCoverModal: () => void;
   onOpenHistoryModal: () => void;
-  darkModeToggle: React.ReactNode;
 }
 
 function formatFileSize(bytes: number): string {
@@ -47,19 +46,27 @@ const PageInserter: React.FC<PageInserterProps> = ({ onInsert, label = 'Add Blan
 export const MergePdfPage: React.FC<MergePdfPageProps> = ({
   onOpenCoverModal,
   onOpenHistoryModal,
-  darkModeToggle,
 }) => {
   const metadata = useLabStore((state) => state.metadata);
-  const toggleFrontPage = useLabStore((state) => state.toggleFrontPage);
-  const goHome = useLabStore((state) => state.goHome);
   const colabPdfFile = useLabStore((state) => state.colabPdfFile);
   const setColabPdfFile = useLabStore((state) => state.setColabPdfFile);
-  const historyEntries = useLabStore((state) => state.historyEntries);
-  const isSaving = useLabStore((state) => state.isSaving);
-  const localSyncStatus = useLabStore((state) => state.localSyncStatus);
 
-  const [layoutMode, setLayoutMode] = useState<MergeLayoutMode>('fit-a4');
-  const [drawBorderOnAllPages, setDrawBorderOnAllPages] = useState<boolean>(true);
+  const [layoutMode, setLayoutMode] = useState<MergeLayoutMode>(() => {
+    const saved = localStorage.getItem(MERGE_LAYOUT_STORAGE_KEY);
+    return saved === 'original-overlay' ? 'original-overlay' : 'fit-a4';
+  });
+  const [drawBorderOnAllPages, setDrawBorderOnAllPages] = useState<boolean>(() => {
+    const saved = localStorage.getItem(MERGE_BORDER_STORAGE_KEY);
+    return saved === null ? true : saved === 'true';
+  });
+
+  useEffect(() => {
+    localStorage.setItem(MERGE_LAYOUT_STORAGE_KEY, layoutMode);
+  }, [layoutMode]);
+
+  useEffect(() => {
+    localStorage.setItem(MERGE_BORDER_STORAGE_KEY, String(drawBorderOnAllPages));
+  }, [drawBorderOnAllPages]);
   const [colabBytes, setColabBytes] = useState<Uint8Array | null>(null);
   const [bodyPages, setBodyPages] = useState<MergePageSlot[]>([]);
 
@@ -216,9 +223,9 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
   }, [mergedUrl]);
 
   const pdfFileName = useMemo(() => {
-    if (!metadata.courseCode && !metadata.labNumber && colabPdfFile) {
+    if (colabPdfFile && (!metadata.includeFrontPage || (!metadata.courseCode && !metadata.labNumber))) {
       const base = colabPdfFile.name.replace(/\.pdf$/i, '');
-      return `${base}_with_FrontPage.pdf`;
+      return metadata.includeFrontPage ? `${base}_with_FrontPage.pdf` : `${base}_bordered.pdf`;
     }
     return getPdfFileName(metadata);
   }, [metadata, colabPdfFile]);
@@ -283,115 +290,49 @@ export const MergePdfPage: React.FC<MergePdfPageProps> = ({
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-[#dceeff] dark:bg-[#0f172a]">
       {/* Top Header */}
-      <header className="bg-white dark:bg-[#1e293b] border-b border-black dark:border-white/20 px-4 sm:px-6 py-3 shrink-0 z-20">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <AppHeader
+        badgeText="Colab PDF Merger"
+        badgeColorClass="bg-[#55db9c]"
+        subtitle={
+          mergedStats
+            ? `${mergedStats.frontPageCount} Front + ${mergedStats.colabPageCount} Colab${
+                mergedStats.blankPageCount > 0 ? ` + ${mergedStats.blankPageCount} Blank` : ''
+              } = ${mergedStats.totalPages} Pages • Click title to go Home`
+            : 'Merge Printed Colab PDF with University Front Page • Click title to go Home'
+        }
+        onOpenCoverModal={onOpenCoverModal}
+        onOpenHistoryModal={onOpenHistoryModal}
+        extraControls={
           <button
             type="button"
-            onClick={goHome}
-            className="flex items-center gap-3 text-left cursor-pointer hover:opacity-80 transition-opacity"
-            title="Return to Home Page"
+            onClick={() => setDrawBorderOnAllPages((v) => !v)}
+            className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer flex items-center gap-1.5 ${
+              drawBorderOnAllPages
+                ? 'bg-[#55db9c] text-black'
+                : 'bg-[#e9e9e9] dark:bg-[#334155] text-black/70 dark:text-white/70'
+            }`}
+            title="Draw matching black page border on all pages of the merged PDF"
           >
-            <div className="w-9 h-9 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] flex items-center justify-center font-display font-extrabold text-lg text-black dark:text-white shrink-0">
-              ⚡
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="font-display font-black text-2xl uppercase tracking-tight leading-none text-black dark:text-white">
-                  LAB SHEET CREATOR
-                </h1>
-                <span className="hidden md:inline-flex px-2.5 py-0.5 rounded-full border border-black dark:border-white/30 bg-[#55db9c] text-black text-[10px] font-bold tracking-[0.032em] uppercase">
-                  Colab PDF Merger
-                </span>
-              </div>
-              <p className="text-[11px] font-bold text-black/60 dark:text-white/60 uppercase tracking-[0.032em] mt-0.5">
-                {mergedStats
-                  ? `${mergedStats.frontPageCount} Front + ${mergedStats.colabPageCount} Colab${
-                      mergedStats.blankPageCount > 0 ? ` + ${mergedStats.blankPageCount} Blank` : ''
-                    } = ${mergedStats.totalPages} Pages • Click title to go Home`
-                  : 'Merge Printed Colab PDF with University Front Page • Click title to go Home'}
-              </p>
-            </div>
+            <span>{drawBorderOnAllPages ? '✓' : '✕'}</span>
+            <span>Border All Pages: {drawBorderOnAllPages ? 'ON' : 'OFF'}</span>
           </button>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Front Page Toggle */}
-            <button
-              type="button"
-              onClick={toggleFrontPage}
-              className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer flex items-center gap-1.5 ${
-                metadata.includeFrontPage
-                  ? 'bg-[#55db9c] text-black'
-                  : 'bg-[#e9e9e9] dark:bg-[#334155] text-black/70 dark:text-white/70'
-              }`}
-              title="Toggle Front Page before your Colab PDF"
-            >
-              <span>{metadata.includeFrontPage ? '✓' : '✕'}</span>
-              <span>Front Page: {metadata.includeFrontPage ? 'ON' : 'OFF'}</span>
-            </button>
-
-            {/* All-Page Border Toggle */}
-            <button
-              type="button"
-              onClick={() => setDrawBorderOnAllPages((v) => !v)}
-              className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all cursor-pointer flex items-center gap-1.5 ${
-                drawBorderOnAllPages
-                  ? 'bg-[#55db9c] text-black'
-                  : 'bg-[#e9e9e9] dark:bg-[#334155] text-black/70 dark:text-white/70'
-              }`}
-              title="Draw matching black page border on all pages of the merged PDF"
-            >
-              <span>{drawBorderOnAllPages ? '✓' : '✕'}</span>
-              <span>Border All Pages: {drawBorderOnAllPages ? 'ON' : 'OFF'}</span>
-            </button>
-
-            {metadata.includeFrontPage && (
-              <button
-                type="button"
-                onClick={onOpenCoverModal}
-                className="px-3 py-1.5 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:text-black text-black dark:text-white text-xs font-bold uppercase tracking-[0.032em] transition-colors cursor-pointer"
-                title="Edit Front Page details"
-              >
-                ⚙ Cover
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onOpenHistoryModal}
-              className={`px-3 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-colors cursor-pointer flex items-center gap-1.5 ${
-                isSaving || localSyncStatus === 'syncing'
-                  ? 'bg-[#ffd731] text-black'
-                  : 'bg-white dark:bg-[#334155] hover:bg-[#e9ccff] dark:hover:bg-[#475569] text-black dark:text-white'
-              }`}
-              title="Open History & Local Folder Backup"
-            >
-              <span>🕘</span>
-              <span className="hidden sm:inline">History</span>
-              {historyEntries.length > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-black text-white dark:bg-[#ffd731] dark:text-black text-[10px] leading-none">
-                  {historyEntries.length}
-                </span>
-              )}
-            </button>
-
-            {darkModeToggle}
-
-            <button
-              type="button"
-              onClick={handleDownloadMerged}
-              disabled={!mergedUrl || isMerging}
-              className={`px-4 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all flex items-center gap-1.5 ${
-                !mergedUrl || isMerging
-                  ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 cursor-not-allowed'
-                  : 'bg-black hover:bg-neutral-800 text-white cursor-pointer active:scale-95'
-              }`}
-            >
-              <span>⬇</span>
-              <span>{isMerging ? 'Merging...' : 'Download Merged PDF'}</span>
-            </button>
-          </div>
-        </div>
-      </header>
+        }
+        primaryAction={
+          <button
+            type="button"
+            onClick={handleDownloadMerged}
+            disabled={!mergedUrl || isMerging}
+            className={`px-4 py-1.5 rounded-full border border-black dark:border-white/30 text-xs font-bold uppercase tracking-[0.032em] transition-all flex items-center gap-1.5 ${
+              !mergedUrl || isMerging
+                ? 'bg-[#e9e9e9] dark:bg-[#334155]/40 text-black/40 dark:text-white/40 border-black/30 cursor-not-allowed'
+                : 'bg-black hover:bg-neutral-800 text-white cursor-pointer active:scale-95'
+            }`}
+          >
+            <span>⬇</span>
+            <span>{isMerging ? 'Merging...' : 'Download Merged PDF'}</span>
+          </button>
+        }
+      />
 
       {/* Main Split Workspace */}
       <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">

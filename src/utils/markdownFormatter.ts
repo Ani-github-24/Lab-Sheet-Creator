@@ -560,6 +560,34 @@ function isListLine(line: string): { indent: number; marker: string; ordered: bo
 }
 
 /**
+ * Consumes consecutive blockquote (`> ...`) lines starting at `startIndex`.
+ */
+export function parseBlockquoteLines(
+  lines: string[],
+  startIndex: number
+): { quoteLines: string[]; nextIndex: number; isScreenshotPlaceholder: boolean } {
+  const quoteLines: string[] = [];
+  let i = startIndex;
+
+  while (i < lines.length) {
+    const qTrimmed = lines[i].trim();
+    if (!qTrimmed.startsWith('>')) break;
+    const inner = stripHtmlBreaks(qTrimmed.replace(/^>\s?/, '')).trim();
+    if (inner || (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] !== '')) {
+      quoteLines.push(inner);
+    }
+    i++;
+  }
+
+  while (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] === '') {
+    quoteLines.pop();
+  }
+
+  const isScreenshotPlaceholder = /screenshot\s*placeholder/i.test(quoteLines.join('\n'));
+  return { quoteLines, nextIndex: i, isScreenshotPlaceholder };
+}
+
+/**
  * Parses a questionText string into structured Markdown blocks (headings, tables, math blocks,
  * blockquotes, lists, horizontal rules, and paragraphs).
  */
@@ -655,25 +683,13 @@ export function parseMarkdownBlocks(markdownText: string): MarkdownBlock[] {
 
     // 5. Blockquote: > ...
     if (trimmed.startsWith('>')) {
-      const quoteLines: string[] = [];
-      while (i < lines.length) {
-        const qTrimmed = lines[i].trim();
-        if (!qTrimmed.startsWith('>')) break;
-        const inner = stripHtmlBreaks(qTrimmed.replace(/^>\s?/, '')).trim();
-        if (inner || (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] !== '')) {
-          quoteLines.push(inner);
-        }
-        i++;
-      }
-      while (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] === '') {
-        quoteLines.pop();
-      }
+      const { quoteLines, nextIndex, isScreenshotPlaceholder } = parseBlockquoteLines(lines, i);
+      i = nextIndex;
       if (quoteLines.length > 0) {
-        const joined = quoteLines.join('\n');
         blocks.push({
           type: 'blockquote',
           lines: quoteLines,
-          isScreenshotPlaceholder: /screenshot\s*placeholder/i.test(joined),
+          isScreenshotPlaceholder,
         });
       }
       continue;

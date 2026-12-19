@@ -1,418 +1,81 @@
-import { LabQuestion, LabMetadata, MarkdownDocCell } from '../store';
-import { stripHtmlBreaks, stripInlineMarkdown } from './markdownFormatter';
+import { LabMetadata, MarkdownDocCell } from '../store';
+import {
+  parseBlockquoteLines,
+  stripHtmlBreaks,
+  stripInlineMarkdown,
+} from './markdownFormatter';
 
-export interface MarkdownParseResult {
+const FRONTMATTER_REGEX = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
+const FRONTMATTER_KEY_MAP: Record<string, keyof LabMetadata> = {
+  labnumber: 'labNumber',
+  lab: 'labNumber',
+  number: 'labNumber',
+  sheetnumber: 'labNumber',
+  title: 'title',
+  labtitle: 'title',
+  coursecode: 'courseCode',
+  course: 'courseCode',
+  coursetitle: 'courseTitle',
+  studentname: 'studentName',
+  name: 'studentName',
+  author: 'studentName',
+  rollnumber: 'rollNumber',
+  roll: 'rollNumber',
+  rollno: 'rollNumber',
+  semester: 'semester',
+  sem: 'semester',
+  academicyear: 'academicYear',
+  year: 'academicYear',
+  batch: 'batch',
+  campus: 'campus',
+  coordinatorname: 'coordinatorName',
+  coordinator: 'coordinatorName',
+  faculty: 'coordinatorName',
+  assignmenttype: 'assignmentType',
+  type: 'assignmentType',
+  dateofsubmission: 'dateOfSubmission',
+  date: 'dateOfSubmission',
+};
+
+export interface FrontmatterExtractResult {
   metadataUpdates: Partial<LabMetadata>;
-  questions: LabQuestion[];
-  stats: {
-    subheadingsCount: number;
-    questionsCount: number;
-    codeBlocksCount: number;
-  };
+  body: string;
+  rawFrontmatter: string;
 }
 
 /**
- * Parses markdown text into Lab questions, subheadings, code snippets, and optional cover metadata.
+ * Extracts optional YAML frontmatter metadata from the top of a Markdown document.
  */
-export function parseMarkdownToLab(markdown: string): MarkdownParseResult {
+export function extractFrontmatter(markdown: string): FrontmatterExtractResult {
+  const trimmed = markdown.trim();
+  const match = trimmed.match(FRONTMATTER_REGEX);
+  if (!match) {
+    return { metadataUpdates: {}, body: trimmed, rawFrontmatter: '' };
+  }
+
   const metadataUpdates: Partial<LabMetadata> = {};
-  let content = markdown.trim();
+  const yaml = match[1];
+  const body = trimmed.slice(match[0].length).trim();
 
-  // 1. Extract YAML frontmatter if present (between leading --- and ---)
-  const frontmatterMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (frontmatterMatch) {
-    const yaml = frontmatterMatch[1];
-    content = content.slice(frontmatterMatch[0].length).trim();
-
-    const lines = yaml.split(/\r?\n/);
-    for (const line of lines) {
-      const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
-      if (kv) {
-        const key = kv[1].toLowerCase().replace(/[-_]/g, '');
-        const val = kv[2].trim().replace(/^['"]|['"]$/g, '');
-
-        if (key === 'labnumber' || key === 'lab' || key === 'number' || key === 'sheetnumber') {
-          metadataUpdates.labNumber = val;
-        } else if (key === 'title' || key === 'labtitle') {
-          metadataUpdates.title = val;
-        } else if (key === 'coursecode' || key === 'course') {
-          metadataUpdates.courseCode = val;
-        } else if (key === 'coursetitle') {
-          metadataUpdates.courseTitle = val;
-        } else if (key === 'studentname' || key === 'name' || key === 'author') {
-          metadataUpdates.studentName = val;
-        } else if (key === 'rollnumber' || key === 'roll' || key === 'rollno') {
-          metadataUpdates.rollNumber = val;
-        } else if (key === 'semester' || key === 'sem') {
-          metadataUpdates.semester = val;
-        } else if (key === 'academicyear' || key === 'year') {
-          metadataUpdates.academicYear = val;
-        } else if (key === 'batch') {
-          metadataUpdates.batch = val;
-        } else if (key === 'campus') {
-          metadataUpdates.campus = val;
-        } else if (key === 'coordinatorname' || key === 'coordinator' || key === 'faculty') {
-          metadataUpdates.coordinatorName = val;
-        } else if (key === 'assignmenttype' || key === 'type') {
-          metadataUpdates.assignmentType = val;
-        } else if (key === 'dateofsubmission' || key === 'date') {
-          metadataUpdates.dateOfSubmission = val;
-        }
-      }
-    }
-  }
-
-  // Check if first line is H1 (# Title) and title not set
-  const h1Match = content.match(/^#\s+([^\r\n]+)\r?\n?/);
-  if (h1Match && !metadataUpdates.title) {
-    metadataUpdates.title = stripInlineMarkdown(h1Match[1].trim(), 'html');
-    const labNumMatch = metadataUpdates.title.match(/(?:Lab|Assignment|Experiment|Sheet)\s*#?(\d+)/i);
-    if (labNumMatch && !metadataUpdates.labNumber) {
-      metadataUpdates.labNumber = labNumMatch[1];
-    }
-    content = content.slice(h1Match[0].length).trim();
-  }
-
-  const questions: LabQuestion[] = [];
-  const lines = content.split(/\r?\n/);
-  let i = 0;
-
-  let currentQuestion: LabQuestion | null = null;
-  let textBuffer: string[] = [];
-
-  const cleanBufferText = (buf: string[]): string => {
-    const joined = buf.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-    return joined;
-  };
-
-  const finalizeCurrent = () => {
-    const extraText = cleanBufferText(textBuffer);
-    textBuffer = [];
-
-    if (currentQuestion) {
-      const hasAttachment = Boolean(currentQuestion.codeSnippet || currentQuestion.screenshotUrl);
-
-      // If currentQuestion already has a code block or image, trailing text (e.g. Observation/Note)
-      // must follow AFTER it as its own block so top-to-bottom order is preserved.
-      if (hasAttachment) {
-        if (
-          currentQuestion.type === 'subheading' ||
-          currentQuestion.questionText.trim() ||
-          currentQuestion.codeSnippet ||
-          currentQuestion.screenshotUrl
-        ) {
-          questions.push(currentQuestion);
-        }
-        currentQuestion = null;
-
-        if (extraText) {
-          questions.push({
-            id: crypto.randomUUID(),
-            prefix: '',
-            questionText: extraText,
-            screenshotUrl: null,
-            type: 'question',
-          });
-        }
-        return;
-      }
-
-      if (extraText) {
-        currentQuestion.questionText = currentQuestion.questionText
-          ? currentQuestion.questionText + '\n\n' + extraText
-          : extraText;
-      }
-
-      if (
-        currentQuestion.type === 'subheading' ||
-        currentQuestion.questionText.trim() ||
-        currentQuestion.codeSnippet ||
-        currentQuestion.screenshotUrl
-      ) {
-        questions.push(currentQuestion);
-      }
-      currentQuestion = null;
-    } else if (extraText) {
-      questions.push({
-        id: crypto.randomUUID(),
-        prefix: '',
-        questionText: extraText,
-        screenshotUrl: null,
-        type: 'question',
-      });
-    }
-  };
-
-  while (i < lines.length) {
-    const rawLine = lines[i];
-    const cleanRawLine = stripHtmlBreaks(rawLine);
-    const trimmed = cleanRawLine.trim();
-
-    // 1. Check for code fence (``` or ~~~), preserving inner indentation relative to fence
-    const codeFenceMatch = rawLine.match(/^(\s*)(```|~~~)(.*)$/);
-    if (codeFenceMatch) {
-      const fenceIndent = codeFenceMatch[1];
-      const fenceMarker = codeFenceMatch[2];
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length) {
-        if (lines[i].trim().startsWith(fenceMarker)) {
-          i++;
-          break;
-        }
-        let codeLine = lines[i];
-        if (fenceIndent.length > 0 && codeLine.startsWith(fenceIndent)) {
-          codeLine = codeLine.slice(fenceIndent.length);
-        }
-        codeLines.push(codeLine);
-        i++;
-      }
-      const codeSnippet = codeLines.join('\n').trimEnd();
-
-      if (
-        currentQuestion &&
-        currentQuestion.type === 'question' &&
-        !currentQuestion.codeSnippet &&
-        !currentQuestion.screenshotUrl
-      ) {
-        const extra = cleanBufferText(textBuffer);
-        textBuffer = [];
-        if (extra) {
-          currentQuestion.questionText = currentQuestion.questionText
-            ? currentQuestion.questionText + '\n\n' + extra
-            : extra;
-        }
-        currentQuestion.codeSnippet = codeSnippet;
-      } else {
-        // Keep preceding label (like "**Sample Output:**") paired with this new code block
-        const pendingIntro = cleanBufferText(textBuffer);
-        textBuffer = [];
-        finalizeCurrent();
-        currentQuestion = {
-          id: crypto.randomUUID(),
-          prefix: '',
-          questionText: pendingIntro,
-          codeSnippet,
-          screenshotUrl: null,
-          type: 'question',
-        };
-      }
-      continue;
-    }
-
-    // 2. Skip standalone horizontal rules (---, ***, ___)
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      i++;
-      continue;
-    }
-
-    // 3. Check for Headings (# .. ######)
-    const headingMatch = rawLine.match(/^(#{1,6})\s+(.*)$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const headingText = headingMatch[2].trim();
-
-      if (level >= 4) {
-        // Minor heading (e.g. "#### Commands" right under "### Task 1:") stays inside
-        // an active prefixed Task/Step question; otherwise starts a clean H4 card.
-        if (
-          currentQuestion &&
-          currentQuestion.type === 'question' &&
-          currentQuestion.prefix &&
-          !currentQuestion.questionText.includes('\n#### ') &&
-          !currentQuestion.codeSnippet &&
-          !currentQuestion.screenshotUrl
-        ) {
-          textBuffer.push(`#### ${headingText}`);
-        } else {
-          finalizeCurrent();
-          currentQuestion = {
-            id: crypto.randomUUID(),
-            prefix: '',
-            questionText: `#### ${headingText}`,
-            screenshotUrl: null,
-            type: 'question',
-          };
-        }
-        i++;
-        continue;
-      }
-
-      // H2 or H3: check if explicitly formatted as a Step / Task / Q# / H2 numbered question
-      const stepTaskMatch = headingText.match(
-        /^([Qq]\d+[\.:]?|(?:Task|Step|Exercise|Experiment|Problem)\s*\d+[\.:]?)\s*(.*)/
-      );
-      const h2NumMatch = level === 2 ? headingText.match(/^(\d+[\.\)])\s+(.*)/) : null;
-      const qMatch = stepTaskMatch || h2NumMatch;
-
-      if (qMatch) {
-        finalizeCurrent();
-        currentQuestion = {
-          id: crypto.randomUUID(),
-          prefix: qMatch[1],
-          questionText: qMatch[2].trim(),
-          screenshotUrl: null,
-          type: 'question',
-        };
-      } else {
-        finalizeCurrent();
-        questions.push({
-          id: crypto.randomUUID(),
-          prefix: '',
-          questionText: stripInlineMarkdown(headingText, 'html'),
-          screenshotUrl: null,
-          type: 'subheading',
-        });
-      }
-      i++;
-      continue;
-    }
-
-    // 4. Check for Blockquote (> ...), with special handling for Screenshot Placeholders
-    if (trimmed.startsWith('>')) {
-      const quoteLines: string[] = [];
-      while (i < lines.length) {
-        const qTrimmed = lines[i].trim();
-        if (!qTrimmed.startsWith('>')) break;
-        const inner = stripHtmlBreaks(qTrimmed.replace(/^>\s?/, '')).trim();
-        if (inner || (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] !== '')) {
-          quoteLines.push(inner);
-        }
-        i++;
-      }
-      while (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] === '') {
-        quoteLines.pop();
-      }
-
-      if (quoteLines.length > 0) {
-        const isScreenshotPlaceholder = /screenshot\s*placeholder/i.test(quoteLines.join('\n'));
-        const formattedQuote = quoteLines.map((l) => (l ? `> ${l}` : '>')).join('\n');
-
-        if (isScreenshotPlaceholder) {
-          finalizeCurrent();
-          questions.push({
-            id: crypto.randomUUID(),
-            prefix: '',
-            questionText: formattedQuote,
-            screenshotUrl: null,
-            type: 'question',
-          });
-        } else {
-          textBuffer.push(formattedQuote);
-        }
-      }
-      continue;
-    }
-
-    // 5. Check for Image tag: ![alt](url)
-    const imgMatch = trimmed.match(/^!\[(.*?)\]\((.*?)\)/);
-    if (imgMatch) {
-      const imgUrl = imgMatch[2].trim();
-      if (currentQuestion && currentQuestion.type === 'question' && !currentQuestion.screenshotUrl) {
-        const extra = cleanBufferText(textBuffer);
-        textBuffer = [];
-        if (extra) {
-          if (!currentQuestion.codeSnippet) {
-            currentQuestion.questionText = currentQuestion.questionText
-              ? currentQuestion.questionText + '\n\n' + extra
-              : extra;
-          } else {
-            finalizeCurrent();
-            currentQuestion = {
-              id: crypto.randomUUID(),
-              prefix: '',
-              questionText: extra,
-              screenshotUrl: imgUrl,
-              type: 'question',
-            };
-            i++;
-            continue;
-          }
-        }
-        currentQuestion.screenshotUrl = imgUrl;
-      } else {
-        const pendingIntro = cleanBufferText(textBuffer);
-        textBuffer = [];
-        finalizeCurrent();
-        currentQuestion = {
-          id: crypto.randomUUID(),
-          prefix: '',
-          questionText: pendingIntro,
-          screenshotUrl: imgUrl,
-          type: 'question',
-        };
-      }
-      i++;
-      continue;
-    }
-
-    // 6. Check for top-level Question / numbered item in body text (unindented)
-    const questionMatch = cleanRawLine.match(
-      /^(\d+[\.\)]|[Qq]\d+[\.:]?|(?:Task|Step|Exercise|Experiment|Problem)\s*\d+[\.:]?)\s+(.*)/
-    );
-    if (questionMatch) {
-      finalizeCurrent();
-      currentQuestion = {
-        id: crypto.randomUUID(),
-        prefix: questionMatch[1],
-        questionText: questionMatch[2].trim(),
-        screenshotUrl: null,
-        type: 'question',
-      };
-      i++;
-      continue;
-    }
-
-    // 7. Normal text lines (including tables, lists, math blocks, paragraphs)
-    if (trimmed.length > 0) {
-      // If inside a numbered/prefixed question, normalize 2-4 space prose continuation indent
-      // while keeping nested list item indentation intact
-      const isNestedListItem = /^\s+[*\-+]\s+/.test(cleanRawLine) || /^\s+\d+[\.\)]\s+/.test(cleanRawLine);
-      if (currentQuestion && !isNestedListItem && /^\s{1,4}\S/.test(cleanRawLine)) {
-        textBuffer.push(trimmed);
-      } else {
-        textBuffer.push(cleanRawLine.trimEnd());
-      }
-    } else {
-      // Preserve single blank line separator inside textBuffer (don't flush prematurely before code fences)
-      if (textBuffer.length > 0 && textBuffer[textBuffer.length - 1] !== '') {
-        textBuffer.push('');
-      }
-    }
-
-    i++;
-  }
-
-  finalizeCurrent();
-
-  // Calculate statistics
-  let subheadingsCount = 0;
-  let questionsCount = 0;
-  let codeBlocksCount = 0;
-
-  for (const q of questions) {
-    if (q.type === 'subheading') {
-      subheadingsCount++;
-    } else {
-      questionsCount++;
-      if (q.codeSnippet) codeBlocksCount++;
+  for (const line of yaml.split(/\r?\n/)) {
+    const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const normalizedKey = kv[1].toLowerCase().replace(/[-_]/g, '');
+    const field = FRONTMATTER_KEY_MAP[normalizedKey];
+    if (field) {
+      (metadataUpdates as Record<string, string>)[field] = kv[2]
+        .trim()
+        .replace(/^['"]|['"]$/g, '');
     }
   }
 
   return {
     metadataUpdates,
-    questions,
-    stats: {
-      subheadingsCount,
-      questionsCount,
-      codeBlocksCount,
-    },
+    body,
+    rawFrontmatter: `---\n${yaml}\n---`,
   };
 }
 
-/**
- * Generates sample markdown demonstrating headers, questions, and code blocks.
- */
 export interface MarkdownDocParseResult {
   metadataUpdates: Partial<LabMetadata>;
   firstHeadingTitle: string;
@@ -420,63 +83,18 @@ export interface MarkdownDocParseResult {
 }
 
 /**
- * Parses Markdown into a normal document sequence of editable text, code, and screenshot cells
- * without forcing Lab-Sheet question prefixes or section banners.
+ * Parses Markdown into a document sequence of editable text, code, and screenshot cells.
  */
 export function parseMarkdownToDocCells(markdown: string): MarkdownDocParseResult {
-  const metadataUpdates: Partial<LabMetadata> = {};
-  let content = markdown.trim();
-
-  // Extract optional YAML frontmatter
-  const frontmatterMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (frontmatterMatch) {
-    const yaml = frontmatterMatch[1];
-    content = content.slice(frontmatterMatch[0].length).trim();
-
-    for (const line of yaml.split(/\r?\n/)) {
-      const kv = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
-      if (kv) {
-        const key = kv[1].toLowerCase().replace(/[-_]/g, '');
-        const val = kv[2].trim().replace(/^['"]|['"]$/g, '');
-        if (key === 'labnumber' || key === 'lab' || key === 'number' || key === 'sheetnumber') {
-          metadataUpdates.labNumber = val;
-        } else if (key === 'title' || key === 'labtitle') {
-          metadataUpdates.title = val;
-        } else if (key === 'coursecode' || key === 'course') {
-          metadataUpdates.courseCode = val;
-        } else if (key === 'coursetitle') {
-          metadataUpdates.courseTitle = val;
-        } else if (key === 'studentname' || key === 'name' || key === 'author') {
-          metadataUpdates.studentName = val;
-        } else if (key === 'rollnumber' || key === 'roll' || key === 'rollno') {
-          metadataUpdates.rollNumber = val;
-        } else if (key === 'semester' || key === 'sem') {
-          metadataUpdates.semester = val;
-        } else if (key === 'academicyear' || key === 'year') {
-          metadataUpdates.academicYear = val;
-        } else if (key === 'batch') {
-          metadataUpdates.batch = val;
-        } else if (key === 'campus') {
-          metadataUpdates.campus = val;
-        } else if (key === 'coordinatorname' || key === 'coordinator' || key === 'faculty') {
-          metadataUpdates.coordinatorName = val;
-        } else if (key === 'assignmenttype' || key === 'type') {
-          metadataUpdates.assignmentType = val;
-        } else if (key === 'dateofsubmission' || key === 'date') {
-          metadataUpdates.dateOfSubmission = val;
-        }
-      }
-    }
-  }
-
+  const { metadataUpdates, body } = extractFrontmatter(markdown);
   const cells: MarkdownDocCell[] = [];
   let firstHeadingTitle = metadataUpdates.title || '';
 
-  if (!content) {
+  if (!body) {
     return { metadataUpdates, firstHeadingTitle, cells };
   }
 
-  const lines = content.split(/\r?\n/);
+  const lines = body.split(/\r?\n/);
   let i = 0;
   let textBuf: string[] = [];
 
@@ -534,7 +152,7 @@ export function parseMarkdownToDocCells(markdown: string): MarkdownDocParseResul
       continue;
     }
 
-    // 3. Heading (# .. ######) — stays in document as its own heading cell
+    // 3. Heading (# .. ######)
     const headingMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
       flushText();
@@ -596,21 +214,9 @@ export function parseMarkdownToDocCells(markdown: string): MarkdownDocParseResul
     // 6. Blockquote (> ...)
     if (trimmed.startsWith('>')) {
       flushText();
-      const quoteLines: string[] = [];
-      while (i < lines.length) {
-        const qTrimmed = lines[i].trim();
-        if (!qTrimmed.startsWith('>')) break;
-        const inner = stripHtmlBreaks(qTrimmed.replace(/^>\s?/, '')).trim();
-        if (inner || (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] !== '')) {
-          quoteLines.push(inner);
-        }
-        i++;
-      }
-      while (quoteLines.length > 0 && quoteLines[quoteLines.length - 1] === '') {
-        quoteLines.pop();
-      }
+      const { quoteLines, nextIndex, isScreenshotPlaceholder } = parseBlockquoteLines(lines, i);
+      i = nextIndex;
       if (quoteLines.length > 0) {
-        const isScreenshotPlaceholder = /screenshot\s*placeholder/i.test(quoteLines.join('\n'));
         if (isScreenshotPlaceholder) {
           cells.push({
             id: crypto.randomUUID(),
@@ -652,6 +258,56 @@ export function parseMarkdownToDocCells(markdown: string): MarkdownDocParseResul
   return { metadataUpdates, firstHeadingTitle, cells };
 }
 
+/**
+ * Serializes `MarkdownDocCell[]` back to raw Markdown while preserving any leading YAML frontmatter,
+ * keeping the Raw `.md` pane and Document & Shots pane synchronized.
+ */
+export function serializeCellsToMarkdown(
+  cells: MarkdownDocCell[],
+  existingRawMarkdown = ''
+): string {
+  const { rawFrontmatter } = extractFrontmatter(existingRawMarkdown);
+  let shotCounter = 0;
+
+  const chunks = cells
+    .map((cell) => {
+      if (cell.kind === 'code') {
+        const lang = (cell.language || '').trim();
+        return `\`\`\`${lang}\n${cell.content.trimEnd()}\n\`\`\``;
+      }
+
+      if (cell.kind === 'screenshot') {
+        if (cell.screenshotUrl) {
+          shotCounter += 1;
+          const caption = cell.content.trim();
+          const urlRef = cell.screenshotUrl.startsWith('blob:')
+            ? `local-screenshot-${shotCounter}`
+            : cell.screenshotUrl;
+          return `![${caption}](${urlRef})`;
+        }
+        const lines = cell.content
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean);
+        if (lines.length === 0) {
+          return '> **[Screenshot Placeholder]**';
+        }
+        const hasTag = /screenshot\s*placeholder/i.test(lines.join('\n'));
+        const prefixed = hasTag ? lines : ['**[Screenshot Placeholder]**', ...lines];
+        return prefixed.map((l) => `> ${l}`).join('\n');
+      }
+
+      return cell.content.trim();
+    })
+    .filter(Boolean);
+
+  const body = chunks.join('\n\n');
+  if (rawFrontmatter && body) {
+    return `${rawFrontmatter}\n\n${body}`;
+  }
+  return rawFrontmatter || body;
+}
+
 export const SAMPLE_MARKDOWN = `---
 labNumber: "1"
 title: "Linux System Calls & Process Management"
@@ -672,8 +328,7 @@ dateOfSubmission: "2026-06-15"
 
 ## Section 1: Process Creation
 
-1. Write a C program to create a child process using fork() and display parent and child PIDs.
-Here is the implementation using fork() and getpid():
+Write a C program to create a child process using \`fork()\` and display parent and child PIDs.
 
 \`\`\`c
 #include <stdio.h>
@@ -695,44 +350,13 @@ int main() {
 }
 \`\`\`
 
-2. Explain the state of an Orphan process and demonstrate how it is adopted by init/systemd.
-An orphan process is a computer process whose parent process has finished or terminated, though it remains running itself.
+> **[Screenshot Placeholder]**
+> Paste terminal output showing parent and child PIDs here.
 
-\`\`\`bash
-# Compile and run in background
-gcc orphan.c -o orphan
-./orphan &
-ps -ef | grep orphan
-\`\`\`
+## Section 2: IPC & Complexity Comparison
 
-## Section 2: IPC Mechanisms
-
-3. Implement Pipe communication between parent and child processes.
-
-\`\`\`c
-#include <stdio.h>
-#include <unistd.h>
-#include <string.h>
-
-int main() {
-    int fd[2];
-    char write_msg[] = "Hello from parent!";
-    char read_msg[100];
-
-    if (pipe(fd) == -1) return 1;
-
-    pid_t pid = fork();
-    if (pid > 0) {
-        close(fd[0]);
-        write(fd[1], write_msg, strlen(write_msg) + 1);
-        close(fd[1]);
-    } else {
-        close(fd[1]);
-        read(fd[0], read_msg, sizeof(read_msg));
-        printf("Child received: %s\\n", read_msg);
-        close(fd[0]);
-    }
-    return 0;
-}
-\`\`\`
+| Mechanism | Direction | Typical Complexity |
+| :--- | :---: | ---: |
+| Anonymous Pipe | Unidirectional | $O(n)$ |
+| Shared Memory | Bidirectional | $O(1)$ |
 `;

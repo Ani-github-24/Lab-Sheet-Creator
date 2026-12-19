@@ -1,8 +1,9 @@
-import React, { ClipboardEvent, useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { DragDropContext, Droppable, Draggable, DropResult } from '@hello-pangea/dnd';
 import { useLabStore, LabQuestion } from '../store';
 import FrontPageEditor from './FrontPageEditor';
 import MarkdownRichText from './MarkdownRichText';
+import ScreenshotDropzone from './ScreenshotDropzone';
 
 interface ColabInserterProps {
   index: number;
@@ -87,29 +88,6 @@ const QuestionCard: React.FC<QuestionCardProps> = ({ q, index, isLast }) => {
     } else if (e.key === 'Escape') {
       setEditText(q.questionText);
       setIsEditing(false);
-    }
-  };
-
-  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
-    e.preventDefault();
-
-    // Check for image in clipboard FIRST
-    const items = e.clipboardData.items;
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].type.includes('image')) {
-        const blob = items[i].getAsFile();
-        if (blob) {
-          attachScreenshot(q.id, blob);
-          return;
-        }
-      }
-    }
-
-    // Otherwise check for plain text / code snippet
-    const text = e.clipboardData.getData('text');
-    if (text && text.trim()) {
-      updateCodeSnippet(q.id, text);
-      return;
     }
   };
 
@@ -227,39 +205,11 @@ const QuestionCard: React.FC<QuestionCardProps> = ({ q, index, isLast }) => {
 
             {!isSubheading && (
               <div className="mt-1 flex flex-col gap-3">
-                {(!q.screenshotUrl && !q.codeSnippet) && (
-                  <div
-                    tabIndex={0}
-                    onPaste={handlePaste}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const file = e.dataTransfer.files?.[0];
-                      if (file && file.type.startsWith('image/')) {
-                        attachScreenshot(q.id, file);
-                      }
-                    }}
-                    className="border border-dashed border-black dark:border-white/30 rounded-[20px] p-6 text-center text-black dark:text-white bg-[#f8fafc] dark:bg-[#0f172a]/60 hover:bg-[#fff9d9] dark:hover:bg-[#1e293b] transition-colors cursor-pointer outline-none flex flex-col items-center justify-center gap-2"
-                  >
-                    <div className="w-8 h-8 rounded-full bg-white dark:bg-[#334155] border border-black dark:border-white/30 flex items-center justify-center text-xs font-bold text-black dark:text-white">
-                      📋
-                    </div>
-                    <p className="text-xs font-bold text-black dark:text-white uppercase tracking-[0.032em]">
-                      Press <kbd className="bg-white dark:bg-[#334155] text-black dark:text-white border border-black dark:border-white/30 rounded-full px-2 py-0.5 text-[10px] mx-1">Ctrl+V</kbd> to paste screenshot or code
-                    </p>
-                    <label className="cursor-pointer text-[11px] font-bold underline uppercase tracking-[0.032em] text-black dark:text-white">
-                      or browse image
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) attachScreenshot(q.id, file);
-                        }}
-                      />
-                    </label>
-                  </div>
+                {!q.screenshotUrl && !q.codeSnippet && (
+                  <ScreenshotDropzone
+                    onAttachImage={(file) => attachScreenshot(q.id, file)}
+                    onPasteText={(text) => updateCodeSnippet(q.id, text)}
+                  />
                 )}
 
                 {q.codeSnippet && (
@@ -346,7 +296,7 @@ const BuilderPanel: React.FC = () => {
               BLANK LAB SHEET
             </h3>
             <p className="text-xs text-black/60 dark:text-white/60 max-w-sm mx-auto mt-1 leading-relaxed">
-              No questions yet. Click <strong>Add Question</strong> below or use <strong>Paste .md</strong> in the top toolbar to load your notes.
+              No questions yet. Click <strong>Add Question</strong> below or open <strong>Markdown (.md)</strong> in the top toolbar to load your notes.
             </p>
           </div>
         ) : (
@@ -374,8 +324,8 @@ const BuilderPanel: React.FC = () => {
         )}
       </div>
 
-      {/* Pill Action Buttons - Sticky to bottom */}
-      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-xl bg-white/95 dark:bg-[#1e293b]/95 backdrop-blur-md border border-black dark:border-white/20 rounded-full p-2 flex gap-3 z-30">
+      {/* Pill Action Buttons - Sticky within Builder Pane */}
+      <div className="sticky bottom-3 mt-4 mx-auto w-full max-w-xl bg-white/95 dark:bg-[#1e293b]/95 backdrop-blur-md border border-black dark:border-white/20 rounded-full p-2 flex gap-3 z-30">
         <button
           onClick={() => addBlankQuestion()}
           className="flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-full border border-black dark:border-white/30 bg-white dark:bg-[#334155] hover:bg-[#ffd731] dark:hover:bg-[#ffd731] text-black dark:text-white dark:hover:text-black text-xs font-bold tracking-[0.032em] uppercase transition-all cursor-pointer"

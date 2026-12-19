@@ -1,11 +1,18 @@
-import { db, DBHistoryEntry, DBMetadata, DBQuestion, DBCoursePreset, DBMarkdownDocCell, DBMarkdownDocState } from '../db';
+import {
+  db,
+  DBHistoryEntry,
+  DBMetadata,
+  DBQuestion,
+  DBCoursePreset,
+  DBMarkdownDocCell,
+  DBMarkdownDocState,
+} from '../db';
 import type { LabMetadata, CoursePreset } from '../store';
 
 export const VAULT_FILE_NAME = 'lab-sheet-vault.json';
 export const LOCAL_FOLDER_SETTING_KEY = 'localSyncFolder';
 export const ACTIVE_MARKDOWN_SETTING_KEY = 'activeMarkdownDoc';
 
-// Minimal File System Access API types not always included in default TypeScript DOM lib
 export type FolderPermissionState = 'granted' | 'prompt' | 'denied';
 
 export interface DirectoryHandleWithPerms extends FileSystemDirectoryHandle {
@@ -68,6 +75,8 @@ export interface SerializedHistoryEntry {
 export interface LabVaultData {
   version: 1;
   exportedAt: number;
+  /** Deduplicated blob dictionary keyed by blob ID; entries reference `"blob:<id>"`. */
+  blobs?: Record<string, string>;
   metadata: SerializedMetadata;
   questions: SerializedQuestion[];
   coursePresets: CoursePreset[];
@@ -76,7 +85,10 @@ export interface LabVaultData {
 }
 
 export function isFileSystemAccessSupported(): boolean {
-  return typeof window !== 'undefined' && typeof (window as WindowWithDirectoryPicker).showDirectoryPicker === 'function';
+  return (
+    typeof window !== 'undefined' &&
+    typeof (window as WindowWithDirectoryPicker).showDirectoryPicker === 'function'
+  );
 }
 
 export function blobToDataUrl(blob: Blob): Promise<string> {
@@ -106,33 +118,91 @@ export function dataUrlToBlob(dataUrl: string): Blob | null {
   }
 }
 
-async function serializeQuestions(questions: DBQuestion[]): Promise<SerializedQuestion[]> {
+async function computeBlobKey(blob: Blob): Promise<string> {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const buf = await blob.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      const hex = Array.from(new Uint8Array(digest))
+        .slice(0, 12)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return `${blob.size}-${hex}`;
+    }
+  } catch {
+    // Fallback below if subtle crypto is unavailable
+  }
+  const dataUrl = await blobToDataUrl(blob);
+  return `${blob.size}-${dataUrl.slice(0, 24)}-${dataUrl.slice(-24)}`;
+}
+
+class BlobPool {
+  readonly map: Record<string, string> = {};
+  private readonly cache = new WeakMap<Blob, string>();
+
+  async store(blob: Blob | null | undefined): Promise<string | null> {
+    if (!blob) return null;
+    const cached = this.cache.get(blob);
+    if (cached) return cached;
+
+    const key = await computeBlobKey(blob);
+    if (!this.map[key]) {
+      this.map[key] = await blobToDataUrl(blob);
+    }
+    const ref = `blob:${key}`;
+    this.cache.set(blob, ref);
+    return ref;
+  }
+}
+
+function resolveBlobRef(
+  ref: string | null | undefined,
+  blobs?: Record<string, string>
+): Blob | null {
+  if (!ref) return null;
+  if (ref.startsWith('blob:')) {
+    const dataUrl = blobs?.[ref.slice(5)];
+    return dataUrl ? dataUrlToBlob(dataUrl) : null;
+  }
+  return dataUrlToBlob(ref);
+}
+
+async function serializeQuestions(
+  questions: DBQuestion[],
+  pool: BlobPool
+): Promise<SerializedQuestion[]> {
   return Promise.all(
     questions.map(async (q) => ({
       id: q.id,
       order: q.order,
       prefix: q.prefix,
       questionText: q.questionText,
-      imageDataUrl: q.imageBlob ? await blobToDataUrl(q.imageBlob) : null,
+      imageDataUrl: await pool.store(q.imageBlob),
       codeSnippet: q.codeSnippet,
       type: q.type || 'question',
     }))
   );
 }
 
-function deserializeQuestions(questions: SerializedQuestion[]): DBQuestion[] {
+function deserializeQuestions(
+  questions: SerializedQuestion[],
+  blobs?: Record<string, string>
+): DBQuestion[] {
   return questions.map((q, idx) => ({
     id: q.id,
     order: q.order ?? idx + 1,
     prefix: q.prefix,
     questionText: q.questionText,
-    imageBlob: q.imageDataUrl ? dataUrlToBlob(q.imageDataUrl) : null,
+    imageBlob: resolveBlobRef(q.imageDataUrl, blobs),
     codeSnippet: q.codeSnippet,
     type: q.type || 'question',
   }));
 }
 
-async function serializeMarkdownCells(cells: DBMarkdownDocCell[]): Promise<SerializedMarkdownCell[]> {
+async function serializeMarkdownCells(
+  cells: DBMarkdownDocCell[],
+  pool: BlobPool
+): Promise<SerializedMarkdownCell[]> {
   return Promise.all(
     cells.map(async (c, idx) => ({
       id: c.id,
@@ -140,19 +210,22 @@ async function serializeMarkdownCells(cells: DBMarkdownDocCell[]): Promise<Seria
       kind: c.kind,
       content: c.content,
       language: c.language,
-      imageDataUrl: c.imageBlob ? await blobToDataUrl(c.imageBlob) : null,
+      imageDataUrl: await pool.store(c.imageBlob),
     }))
   );
 }
 
-function deserializeMarkdownCells(cells: SerializedMarkdownCell[]): DBMarkdownDocCell[] {
+function deserializeMarkdownCells(
+  cells: SerializedMarkdownCell[],
+  blobs?: Record<string, string>
+): DBMarkdownDocCell[] {
   return cells.map((c, idx) => ({
     id: c.id,
     order: c.order ?? idx + 1,
     kind: c.kind,
     content: c.content,
     language: c.language,
-    imageBlob: c.imageDataUrl ? dataUrlToBlob(c.imageDataUrl) : null,
+    imageBlob: resolveBlobRef(c.imageDataUrl, blobs),
   }));
 }
 
@@ -164,6 +237,8 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
     db.history.orderBy('updatedAt').reverse().toArray(),
     db.settings.get(ACTIVE_MARKDOWN_SETTING_KEY),
   ]);
+
+  const pool = new BlobPool();
 
   const rawMeta: LabMetadata & { logoBlob?: Blob | null } = dbMeta
     ? { ...dbMeta }
@@ -186,10 +261,10 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
     logoUrl: null,
     fontFamily: rawMeta.fontFamily || 'Helvetica',
     includeFrontPage: rawMeta.includeFrontPage ?? true,
-    logoDataUrl: rawMeta.logoBlob ? await blobToDataUrl(rawMeta.logoBlob) : null,
+    logoDataUrl: await pool.store(rawMeta.logoBlob),
   };
 
-  const serializedQuestions = await serializeQuestions(dbQuestions);
+  const serializedQuestions = await serializeQuestions(dbQuestions, pool);
 
   const serializedHistory: SerializedHistoryEntry[] = await Promise.all(
     dbHistory.map(async (entry) => ({
@@ -201,13 +276,15 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
       metadata: {
         ...entry.metadata,
         logoUrl: null,
-        logoDataUrl: entry.metadata.logoBlob ? await blobToDataUrl(entry.metadata.logoBlob) : null,
+        logoDataUrl: await pool.store(entry.metadata.logoBlob),
       },
-      questions: await serializeQuestions(entry.questions),
+      questions: await serializeQuestions(entry.questions, pool),
       docMode: entry.docMode,
       rawMarkdown: entry.rawMarkdown,
       markdownDocTitle: entry.markdownDocTitle,
-      markdownCells: entry.markdownCells ? await serializeMarkdownCells(entry.markdownCells) : undefined,
+      markdownCells: entry.markdownCells
+        ? await serializeMarkdownCells(entry.markdownCells, pool)
+        : undefined,
     }))
   );
 
@@ -216,7 +293,7 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
     ? {
         rawMarkdown: rawMdState.rawMarkdown || '',
         markdownDocTitle: rawMdState.markdownDocTitle || '',
-        cells: await serializeMarkdownCells(rawMdState.cells || []),
+        cells: await serializeMarkdownCells(rawMdState.cells || [], pool),
         updatedAt: rawMdState.updatedAt || Date.now(),
       }
     : null;
@@ -224,6 +301,7 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
   return {
     version: 1,
     exportedAt: Date.now(),
+    blobs: pool.map,
     metadata: cleanMeta,
     questions: serializedQuestions,
     coursePresets: dbPresets.map((p) => ({
@@ -238,7 +316,8 @@ export async function serializeVaultFromDB(fallbackMetadata: LabMetadata): Promi
 }
 
 export async function restoreVaultToDB(vault: LabVaultData): Promise<void> {
-  const logoBlob = vault.metadata.logoDataUrl ? dataUrlToBlob(vault.metadata.logoDataUrl) : null;
+  const blobs = vault.blobs;
+  const logoBlob = resolveBlobRef(vault.metadata.logoDataUrl, blobs);
   const { logoDataUrl: _ignored, ...metaFields } = vault.metadata;
   const dbMeta: DBMetadata = {
     ...metaFields,
@@ -247,7 +326,7 @@ export async function restoreVaultToDB(vault: LabVaultData): Promise<void> {
     logoBlob,
   };
 
-  const dbQuestions = deserializeQuestions(vault.questions || []);
+  const dbQuestions = deserializeQuestions(vault.questions || [], blobs);
   const dbPresets: DBCoursePreset[] = (vault.coursePresets || []).map((p) => ({
     id: p.id,
     title: p.title,
@@ -256,7 +335,7 @@ export async function restoreVaultToDB(vault: LabVaultData): Promise<void> {
   }));
 
   const dbHistory: DBHistoryEntry[] = (vault.history || []).map((entry) => {
-    const entryLogoBlob = entry.metadata.logoDataUrl ? dataUrlToBlob(entry.metadata.logoDataUrl) : null;
+    const entryLogoBlob = resolveBlobRef(entry.metadata.logoDataUrl, blobs);
     const { logoDataUrl: _eIgnored, ...entryMeta } = entry.metadata;
     return {
       id: entry.id,
@@ -269,11 +348,13 @@ export async function restoreVaultToDB(vault: LabVaultData): Promise<void> {
         logoUrl: null,
         logoBlob: entryLogoBlob,
       },
-      questions: deserializeQuestions(entry.questions || []),
+      questions: deserializeQuestions(entry.questions || [], blobs),
       docMode: entry.docMode,
       rawMarkdown: entry.rawMarkdown,
       markdownDocTitle: entry.markdownDocTitle,
-      markdownCells: entry.markdownCells ? deserializeMarkdownCells(entry.markdownCells) : undefined,
+      markdownCells: entry.markdownCells
+        ? deserializeMarkdownCells(entry.markdownCells, blobs)
+        : undefined,
     };
   });
 
@@ -301,10 +382,12 @@ export async function restoreVaultToDB(vault: LabVaultData): Promise<void> {
         value: {
           rawMarkdown: vault.markdownDoc.rawMarkdown || '',
           markdownDocTitle: vault.markdownDoc.markdownDocTitle || '',
-          cells: deserializeMarkdownCells(vault.markdownDoc.cells || []),
+          cells: deserializeMarkdownCells(vault.markdownDoc.cells || [], blobs),
           updatedAt: vault.markdownDoc.updatedAt || Date.now(),
         } satisfies DBMarkdownDocState,
       });
+    } else {
+      await db.settings.delete(ACTIVE_MARKDOWN_SETTING_KEY);
     }
   });
 }
@@ -359,7 +442,12 @@ export async function readVaultFromFolder(
     }
     return parsed;
   } catch (err: unknown) {
-    if (err && typeof err === 'object' && 'name' in err && (err as { name: string }).name === 'NotFoundError') {
+    if (
+      err &&
+      typeof err === 'object' &&
+      'name' in err &&
+      (err as { name: string }).name === 'NotFoundError'
+    ) {
       return null;
     }
     throw err;
